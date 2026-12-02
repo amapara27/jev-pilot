@@ -13,7 +13,7 @@ import numpy as np
 
 
 AUDIO_BLOCK_SAMPLES = 1_024
-MAX_AUDIO_BLOCKS = 64
+MAX_AUDIO_BLOCKS = 470  # ~30 s at 1024 samples/16 kHz (~2 MB) before the explicit backlog error
 DEFAULT_EOU_SILENCE_MS = 650
 DEFAULT_SPEECH_THRESHOLD = 0.012
 DRAFT_AFTER_MS = 150

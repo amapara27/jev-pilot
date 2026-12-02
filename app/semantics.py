@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import re
+from urllib.parse import urlsplit
 
 from .models import ActionCandidate, JSONValue
 from .web_navigation import WEB_OPERATIONS, navigation_spans, normalize_web_url, search_url, suffix_search_span
@@ -22,7 +23,7 @@ OPERATIONS = {
     "TYPE_TEXT": "Insert an exact text span into a focused field with can_type=true, without submission. App-level targets cannot execute insertion.",
     "KEYBOARD_ACTION": "Perform an explicit supplied command in its observed editor/menu/window context. No payload. Follow next_command; maximize means enter full screen, minimize means minimize that window. Enter is separate from typing and unavailable in Terminal.",
     "SCROLL": "Send one wheel event to an observed scrollable area with remaining range. No payload. Follow next_command; never scroll without a grounded scroll target.",
-    "OPEN_WEBSITE": "Open an exact named-site/domain/HTTP URL span in an installed browser. Choose the default_browser unless a browser is explicitly requested. Never insert into an editor.",
+    "OPEN_WEBSITE": "Open an exact named-site/domain/HTTP URL span in an installed browser. Use the requested browser, else the active browser, else the default_browser. Never insert into an editor.",
     "SEARCH_WEB": "Search a supplied website_search target (Google or YouTube) with an exact query span. Choose the default browser unless explicitly requested. Never use Finder search or type into an editor.",
     "PREPARE_SEARCH": "Activate Finder's observed Find menu to expose a search query field. Carry the query span (or none); do not enter it yet.",
     "SEARCH": "Set Finder's observed search query to an exact text span. Never type a search into a document.",
@@ -177,7 +178,11 @@ class SemanticMenu:
                 if operation == "PRESS_CONTROL":
                     parameters["label"] = target["label"]
                     parameters["requested_click"] = requested_click(self.goal, target["label"])
+                    parameters.update(url=target.get("url"), in_web=bool(target.get("in_web")))
                     description = f"Press {target['label']!r} in the active app."
+                    if target.get("url"):
+                        destination = urlsplit(target["url"])
+                        description = f"Press {target['label']!r}, which goes to {destination.netloc}{destination.path}."
                 action = ActionCandidate(f"{operation}:{identifier}", operation, parameters, description)
         return semantic, action
 
@@ -187,9 +192,13 @@ class SemanticMenu:
         span = next((key for key in self.payloads if key != "none"), "none")
         suffix = suffix_search_span(self.goal)
         query_ids = [key for key, payload in self.payloads.items() if suffix and (payload.get('start'), payload.get('end')) == suffix[1:]]
+        # The runtime refuses to type an explicit command tail, so Jev isn't asked to choose a span containing one.
+        commands = [position for position, _ in command_actions(self.goal, with_positions=True)]
+        tailed = {key for key, payload in self.payloads.items()
+                  if key != "none" and any(payload["start"] < position < payload["end"] for position in commands)}
         criteria = {}
         for operation, description in OPERATIONS.items():
-            payload_ids = [key for key in self.payloads if key != "none"]
+            payload_ids = [key for key in self.payloads if key not in {"none", *tailed}]
             if operation == "OPEN_WEBSITE":
                 payload_ids = [key for key in payload_ids if normalize_web_url(self.payloads[key]["text"])]
             elif operation == "SEARCH_WEB":
@@ -209,7 +218,7 @@ class SemanticMenu:
                 if operation not in {"TYPE_TEXT", "CREATE_NOTE", "PREPARE_SEARCH", "SEARCH", "SELECT_ITEM", "OPEN_ITEM"} or action is not None:
                     targets.append(identifier)
             if operation in PREPARATION_OPERATIONS:
-                payload_ids = ['none', *query_ids] if suffix else list(self.payloads)
+                payload_ids = ['none', *query_ids] if suffix else [key for key in self.payloads if key not in tailed]
             elif operation not in {"TYPE_TEXT", "SEARCH", "RUN_COMMAND"} | WEB_OPERATIONS:
                 payload_ids = ["none"]
             criteria[operation] = {"description": description, "available_targets": targets,

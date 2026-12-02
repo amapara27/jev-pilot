@@ -142,8 +142,8 @@ class InteractionTarget:
 
         return {'scope': 'interaction', 'command': self.command, 'bundle_identifier': self.bundle,
                 'process_identifier': self.pid, 'label': self.menu_label or self.area_label or self.command.replace('_', ' '),
-                'field_id': self.field_id, 'requires_confirmation': self.command in {'cut', 'close_tab'} or
-                self.command == 'enter' and not (self.editor and self.editor.role == 'AXTextArea' and self.bundle in {'com.apple.TextEdit', 'com.apple.Notes'})}
+                # v0.5: no command is risky by name; low confidence still asks and Terminal input is still denied.
+                'field_id': self.field_id, 'requires_confirmation': False}
 
 
 class NativeInteractions:

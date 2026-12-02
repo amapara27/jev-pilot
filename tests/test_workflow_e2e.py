@@ -421,8 +421,11 @@ class WorkflowEndToEnd(unittest.TestCase):
             client = ClickJev(plan=[])
             with patch('app.runtime.verify_action', side_effect=lambda *a, **kw: verify_action(*a, timeout_seconds=0, **kw)):
                 result = run_goal('click Downloads', desktop, client=client)
-            success = mode in {'link', 'button'}
+            # v0.5 R9: a same-window navigation to another URL (a redirect) verifies, under its own reason.
+            success = mode in {'link', 'button', 'wrong_destination'}
             self.assertEqual(result['outcome'] == 'completed', success, (mode, result))
+            if mode == 'wrong_destination':
+                self.assertEqual(result['steps'][0]['verification']['reason'], 'link_navigation_observed')
             dispatched = mode in {'link', 'button', 'ignored', 'wrong_destination', 'focus_only'}
             self.assertEqual(len(ax.effects), int(dispatched), (mode, result))
             self.assertNotIn(destination, json.dumps(client.calls))
@@ -446,9 +449,12 @@ class WorkflowEndToEnd(unittest.TestCase):
                     result = original_press(node, action)
                     if mode in {"new_document", "repeat", "window_drift"}:
                         old_editor = ax.editor
-                        ax.editor = Node(**{**old_editor.attrs, "AXValue": "", "AXSelectedTextRange": (0, 0)})
+                        # v0.5 R8: a new document opens in a new window, as in TextEdit; an in-place rebuild doesn't verify.
+                        ax.window = Node(**{**ax.window.attrs, "AXChildren": list(ax.window.attrs["AXChildren"])})
+                        ax.editor = Node(**{**old_editor.attrs, "AXValue": "", "AXSelectedTextRange": (0, 0), "AXParent": ax.window})
                         ax.editor.writable = set(old_editor.writable)
                         ax.window.attrs["AXChildren"][0] = ax.editor
+                        ax.application.attrs["AXFocusedWindow"] = ax.window
                         ax.application.attrs["AXFocusedUIElement"] = ax.window
                     return result
                 ax.AXUIElementPerformAction = press
@@ -488,7 +494,12 @@ class WorkflowEndToEnd(unittest.TestCase):
                     if mode == "dangerous":
                         self.assertEqual(report["outcome"], "blocked")
                     if mode == "unknown_rejected":
-                        self.assertEqual(report["outcome"], "rejected")
+                        if bundle == "com.apple.TextEdit":
+                            self.assertEqual(report["outcome"], "rejected")
+                        else:
+                            # v0.5 P1: a control sharing no word with "press New Document" is never offered or sent.
+                            self.assertEqual(report["outcome"], "failed")
+                            self.assertNotIn("Perform Unknown Task", json.dumps(client.calls))
                     if mode == "repeat":
                         self.assertEqual(report["rejected_decision"]["factor"], "operation")
                 cases[f"{bundle}_{mode}"] = report
@@ -605,7 +616,7 @@ class WorkflowEndToEnd(unittest.TestCase):
                     model.create_streaming_session = lambda **kwargs: Session()
                     with tempfile.TemporaryDirectory() as directory:
                         report_path = Path(directory) / "report.json"
-                        argv = ["--listen", "--silence-ms", "200"] if voice else [goal]
+                        argv = ["--listen", "--always-on", "--silence-ms", "200"] if voice else [goal]
                         status = main([*argv, "--yes", "--report", str(report_path)], desktop=desktop, client=client, output=io.StringIO(),
                                       speech_model=model, audio_source_factory=FakeMicrophone)
                         session_report = json.loads(report_path.read_text())

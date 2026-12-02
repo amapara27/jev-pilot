@@ -12,9 +12,35 @@ from .interactions import WINDOW_COMMANDS
 
 
 SAFARI_UNPROMPTED_COMMANDS = {'new_tab', 'close_tab'}
-# Requested clicks on these labels still ask: they send, commit or sign out.
-COMMITTING_LABEL = re.compile(r"\b(?:send|submit|pay|order|checkout|check\s+out|confirm|sign\s+out|log\s*out|post|publish|"
-                              r"unsubscribe|transfer|eject|install|restart|shut\s+down|quit)\b", re.I)
+# Clicks on these words (in a label or a link's destination) still ask: they send, commit, grant, remove or sign in/out.
+COMMITTING_LABEL = re.compile(r"\b(?:send|submit|pay|order|checkout|check\s+out|confirm|sign\s*(?:out|in)|log\s*(?:out|in)|post|publish|"
+                              r"unsubscribe|subscribe|transfer|eject|install|uninstall|restart|shut\s+down|quit|"
+                              r"allow|accept|agree|authori[sz]e|grant|remove|add\s+to\s+(?:cart|bag)|book|reserve|donate|"
+                              r"share|invite|discard|don[\u2019']?t\s+save|reply|forward|push|merge)\b", re.I)
+# Opening these runs code or hands off to another app or URL; they are never opened by voice.
+RUNNABLE_SUFFIXES = {".app", ".command", ".sh", ".workflow", ".scpt", ".scptd", ".pkg", ".mpkg", ".dmg", ".webloc", ".url",
+                     ".terminal", ".tool", ".zsh", ".bash", ".csh", ".jar", ".action", ".applescript", ".osax",
+                     ".fileloc", ".inetloc"}
+FAMILIAR_CONTROLS = {'new', 'new document', 'new window', 'new tab', 'find', 'search', 'back', 'next', 'cancel', 'preferences', 'settings'}
+
+
+def _url_words(url) -> str:
+    """Path and query as plain words, so "/account_delete?confirm=1" reads "account delete confirm 1"."""
+
+    parts = urlparse(url or "")
+    return re.sub(r"[\W_]+", " ", unquote(f"{parts.path} {parts.query}"))
+
+
+def _alias_to_app(path: Path) -> bool:
+    """A Finder alias or symlink is judged by what it opens, not by its own name."""
+
+    try:
+        from Foundation import NSURL
+        resolved, _ = NSURL.URLByResolvingAliasFileAtURL_options_error_(NSURL.fileURLWithPath_(str(path)), 0, None)
+        target = Path(resolved.path()) if resolved is not None else path.resolve()
+    except Exception:
+        target = path.resolve()
+    return target.suffix.casefold() in RUNNABLE_SUFFIXES
 
 
 def blocked_goal(goal: str) -> bool:
@@ -36,9 +62,15 @@ def requires_confirmation(action: ActionCandidate) -> bool:
 
     if action.parameters.get('requires_confirmation'):
         return True
-    return action.kind == 'PRESS_CONTROL' and action.parameters.get('label', '').casefold().strip('.…') not in {
-        'new', 'new document', 'new window', 'new tab', 'find', 'search', 'back', 'next', 'cancel', 'preferences', 'settings',
-    }
+    if action.kind != 'PRESS_CONTROL':
+        return False
+    label = action.parameters.get('label', '')
+    if COMMITTING_LABEL.search(label) or COMMITTING_LABEL.search(_url_words(action.parameters.get('url'))):
+        return True
+    if action.parameters.get('requested_click'):
+        return False
+    # A web control the user didn't name always asks: page authors choose its label.
+    return action.parameters.get('in_web', False) or label.casefold().strip('.…') not in FAMILIAR_CONTROLS
 
 
 def disposition(action: ActionCandidate, confidence: float, *, auto_approve_basic: bool = False) -> str:
@@ -46,7 +78,7 @@ def disposition(action: ActionCandidate, confidence: float, *, auto_approve_basi
 
     if action.kind == "STOP":
         return "deny"
-    # User preference: Safari new/close tab never prompt; tab count is still verified after the effect.
+    # User preference: Safari new tab and close tab never prompt, even at low confidence.
     if (action.kind == 'KEYBOARD_ACTION' and action.parameters.get('bundle_identifier') == 'com.apple.Safari'
             and action.parameters.get('command') in SAFARI_UNPROMPTED_COMMANDS):
         return 'allow'
@@ -61,17 +93,20 @@ def disposition(action: ActionCandidate, confidence: float, *, auto_approve_basi
         return "allow" if auto_approve_basic or confidence >= 0.82 else "confirm"
     if action.kind == "PRESS_CONTROL":
         label = action.parameters.get("label", "")
-        if blocked_goal(label) or action.parameters.get("bundle_identifier") == "com.apple.Terminal":
+        if (blocked_goal(label) or blocked_goal(_url_words(action.parameters.get("url")))
+                or action.parameters.get("bundle_identifier") == "com.apple.Terminal"):
             return "deny"
-        # User preference: a control the user explicitly asked to click doesn't prompt, unless its label commits something.
-        if action.parameters.get("requested_click") and not COMMITTING_LABEL.search(label):
+        if requires_confirmation(action):
+            return "confirm"
+        # User preference: a control the user explicitly asked to click doesn't prompt, even at low confidence.
+        if action.parameters.get("requested_click"):
             return "allow"
-        return 'confirm' if requires_confirmation(action) or confidence < 0.82 else 'allow'
+        return 'confirm' if confidence < 0.82 else 'allow'
     if action.kind == "SEARCH" and (not action.parameters.get("text") or len(action.parameters["text"]) > 4096 or any(ord(c) < 32 or c in "\u2028\u2029" for c in action.parameters["text"])):
         return "deny"
     if action.kind == "OPEN_ITEM":
         path = Path(unquote(urlparse(action.parameters.get("url", "")).path))
-        if path.suffix.casefold() in {".app", ".command", ".sh", ".workflow", ".scpt", ".scptd", ".pkg", ".dmg", ".webloc", ".url"}:
+        if path.suffix.casefold() in RUNNABLE_SUFFIXES or _alias_to_app(path):
             return "deny"
     if action.kind not in {"OPEN_APP", "FOCUS_APP", "FOCUS_FIELD", "TYPE_TEXT", "CREATE_NOTE", "PREPARE_SEARCH", "SEARCH", "SELECT_ITEM", "OPEN_ITEM"}:
         return "deny"

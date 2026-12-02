@@ -275,7 +275,7 @@ class InputActionsEndToEnd(unittest.TestCase):
                     with patch('app.speech_runtime.run_live_asr', side_effect=capture), \
                             patch('app.cli.sys.stdin.isatty', return_value=True), \
                             patch('app.cli._confirm_action', return_value=False) as prompt:
-                        status = main([*(['--listen'] if voice else [goal]), '--yes', '--report', str(path)],
+                        status = main([*(['--listen', '--always-on'] if voice else [goal]), '--yes', '--report', str(path)],
                                       desktop=desktop, client=client, output=io.StringIO(), speech_model=FakeSpeechModel())
                     report = json.loads(path.read_text())
                 result = report['runs'][0] if voice else report
@@ -288,7 +288,7 @@ class InputActionsEndToEnd(unittest.TestCase):
         Path('.build/yes-workflow-approvals-e2e.json').write_text(json.dumps(records, indent=2))
 
     def test_yes_keeps_risky_interaction_prompts_in_text_and_voice(self):
-        """Cut, tab closure outside Safari and generic Enter never inherit routine auto-approval."""
+        """v0.5 S2: cut, tab closure outside Safari and generic Enter no longer prompt, with or without --yes."""
 
         records = {}
         for voice in (False, True):
@@ -311,14 +311,13 @@ class InputActionsEndToEnd(unittest.TestCase):
                     with patch('app.speech_runtime.run_live_asr', side_effect=capture), \
                             patch('app.cli.sys.stdin.isatty', return_value=True), \
                             patch('app.cli._confirm_action', return_value=False) as prompt:
-                        main([*(['--listen'] if voice else [goal]), '--yes', '--report', str(path)],
+                        main([*(['--listen', '--always-on'] if voice else [goal]), '--yes', '--report', str(path)],
                              desktop=desktop, client=client, output=io.StringIO(), speech_model=FakeSpeechModel())
                     report = json.loads(path.read_text())
                 result = report['runs'][0] if voice else report
-                self.assertEqual(result['outcome'], 'rejected', result)
-                self.assertEqual(prompt.call_count, 1)
-                self.assertFalse(result['effect_sent'])
-                self.assertEqual(ax.effects, [])
+                self.assertNotEqual(result['outcome'], 'rejected', result)
+                self.assertEqual(prompt.call_count, 0)
+                self.assertTrue(result['effect_sent'], result)
                 records[f'{"voice" if voice else "text"}_{command}'] = report
         Path('.build/yes-risky-approvals-e2e.json').write_text(json.dumps(records, indent=2))
 
@@ -344,10 +343,14 @@ class InputActionsEndToEnd(unittest.TestCase):
             client = InteractionJev(plan=[('KEYBOARD_ACTION', 'action:select_all', 'none'),
                                           ('KEYBOARD_ACTION', 'action:copy', 'none'),
                                           ('KEYBOARD_ACTION', 'action:cut', 'none')])
-            result = run_goal('select all and copy and cut', desktop, client=client, approve=lambda _: approval)
-            self.assertEqual(result['outcome'], 'completed' if approval else 'rejected', result)
-            self.assertEqual(clipboard.count, 2 if approval else 1)
-            self.assertEqual(ax.editor.attrs['AXValue'], '' if approval else 'hello')
+            asked = []
+            result = run_goal('select all and copy and cut', desktop, client=client,
+                              approve=lambda action: asked.append(action) or approval)
+            # v0.5 S2: cut no longer needs approval, so the answer is never consulted at high confidence.
+            self.assertEqual(result['outcome'], 'completed', result)
+            self.assertEqual(asked, [])
+            self.assertEqual(clipboard.count, 2)
+            self.assertEqual(ax.editor.attrs['AXValue'], '')
             records.append(result)
         Path('.build/keyboard-menu-e2e.json').write_text(json.dumps(records, indent=2))
 
@@ -429,7 +432,7 @@ class InputActionsEndToEnd(unittest.TestCase):
                     return super().system_one(state, questions, **kwargs)
 
             desktop, client = FakeDesktop(), Client(confidence=0.3)
-            status = main(['--listen', '--auto-approve-basic', '--silence-ms', '200', '--report', str(report_path)],
+            status = main(['--listen', '--always-on', '--auto-approve-basic', '--silence-ms', '200', '--report', str(report_path)],
                           desktop=desktop, client=client, output=io.StringIO(), speech_model=Model(), audio_source_factory=Source)
             report = json.loads(report_path.read_text())
             self.assertEqual(status, 1)  # Session records the blocked command even after recovery.

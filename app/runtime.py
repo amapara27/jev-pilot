@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from concurrent.futures import Future, wait
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from threading import Event
 import re
@@ -24,6 +24,8 @@ from .interactions import QUOTES, command_actions, action_operation
 
 MAX_STEPS = 4
 DRAFT_MAX_AGE = 3
+# One worker: Jev calls never overlap, and the caller's thread stays free to pump the panel and notice Stop.
+_JEV_WORKER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="jev")
 
 
 @dataclass(frozen=True)
@@ -108,6 +110,7 @@ def run_goal(
     auto_approve_basic: bool = False,
     draft: DraftDecision | None = None,
     speech_ended_at: float | None = None,
+    idle: Callable[[], object] | None = None,
 ) -> dict[str, object]:
     """Let Jev select each prerequisite; never repeat a sent or uncertain insertion."""
 
@@ -123,13 +126,7 @@ def run_goal(
     inserted_field = None
     pressed_controls = set()
     recoveries = 0
-    required = required_workflow_operations(goal)
-    desktop.named_click = 'PRESS_CONTROL' in required
-    workflow = bool(required - {"TYPE_TEXT"})
-    limit = 8 if workflow else MAX_STEPS
     verified_operations = set()
-    commands, ordered, typing = _goal_commands(goal, required)
-    desktop.interaction_commands = commands
     command_index = 0
 
     def timing(name: str) -> None:
@@ -156,6 +153,12 @@ def run_goal(
             report["outcome"] = "blocked"
             report["reason"] = "This request is outside the local safety boundary."
             return report
+        required = required_workflow_operations(goal)
+        desktop.named_click = 'PRESS_CONTROL' in required
+        workflow = bool(required - {"TYPE_TEXT"})
+        limit = 8 if workflow else MAX_STEPS
+        commands, ordered, typing = _goal_commands(goal, required)
+        desktop.interaction_commands = commands
 
         index = -1
         while index + 1 < limit:
@@ -173,6 +176,8 @@ def run_goal(
                 while not draft.future.done() and not cancellation_requested():
                     # A client supplied by the caller may not support overlapping requests.
                     wait((draft.future,), timeout=0.05)
+                    if idle is not None:
+                        idle()
                 if cancellation_requested():
                     return report
                 if status == 'hit':
@@ -256,7 +261,14 @@ def run_goal(
                                             "effect_sent": item["effect_sent"], "verified": item["verified"],
                                             "outcome": item.get("outcome")}
                                            for item in report["steps"][-8:]]
-                decision = _select(goal, state, menu, model, client)
+                pending = _JEV_WORKER.submit(_select, goal, state, menu, model, client)
+                while not pending.done():
+                    if cancellation_requested():
+                        return report  # the late answer is discarded; the worker finishes it unseen
+                    if idle is not None:
+                        idle()
+                    wait((pending,), timeout=0.05)
+                decision = pending.result()
             action = decision.selected_candidate
             report["decision"] = decision.to_dict()
             step = {"index": index + 1, "decision": decision.to_dict(), "effect_sent": False, "verified": False}
@@ -465,6 +477,8 @@ def run_goal(
             report["effect_sent"] = any(item["effect_sent"] for item in report["steps"])
         report["reason"] = str(error)
     except KeyboardInterrupt:
+        if cancel_event is not None:
+            cancel_event.set()  # Ctrl-C also ends a voice session instead of only this goal
         report["outcome"] = "cancelled"
         report["reason"] = "Interrupted; any already sent effect cannot be undone."
     except Exception as error:

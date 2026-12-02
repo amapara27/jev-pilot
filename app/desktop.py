@@ -13,13 +13,16 @@ from Foundation import NSDate, NSRunLoop, NSBundle, NSURL
 
 from .models import ActionCandidate
 from .decision import MAX_CHOICE_OPTIONS
-from .semantics import SemanticMenu, extract_payloads, required_workflow_operations
+from .semantics import SemanticMenu, extract_payloads, requested_click, required_workflow_operations
 from .text_input import NativeText, TextField, TextInputError
 from .workflows import NativeWorkflows, WorkflowTarget, WORKFLOW_KINDS, file_identity
 from .verification import selected_notes
 from .app_catalog import APP_ALIASES, APPLICATION_ROOTS, discover_applications
 from .web_navigation import BROWSER_BUNDLES, SEARCH_SITES, WEB_OPERATIONS, browser_url, normalize_web_url
-from .interactions import NativeInteractions, InteractionTarget, WINDOW_COMMANDS, TEXT_COMMANDS
+from .interactions import QUOTES, NativeInteractions, InteractionTarget, WINDOW_COMMANDS, TEXT_COMMANDS
+
+# Apps with built-in spoken aliases stay offered (typing and Notes flows need them); other installed apps stay local.
+STOCK_APPS = {bundle for _, bundle, _ in APP_ALIASES}
 
 
 @dataclass(frozen=True)
@@ -248,15 +251,39 @@ class MacDesktop:
                 raise DesktopError(f"The app name {alias!r} is ambiguous: {', '.join(sorted(bundles))}. Specify its bundle identifier.")
         default_browser = self.default_browser()
         for name, bundle_id, aliases in catalog:
+            running = any(app.bundle_id == bundle_id for app in state.running)
+            active = bool(state.active and state.active.bundle_id == bundle_id)
+            named = any(re.search(r"(?<!\w)" + re.escape(alias) + r"(?!\w)", command) for alias in (name.casefold(), *aliases))
+            # Privacy: the installed-app inventory stays local; only aliased apps and apps this command could use are sent.
+            if not (running or active or named or bundle_id in STOCK_APPS or bundle_id in BROWSER_BUNDLES
+                    or bundle_id == default_browser):
+                continue
             targets[bundle_id] = {
                 "name": name, "bundle_identifier": bundle_id, "aliases": list(aliases),
-                "running": any(app.bundle_id == bundle_id for app in state.running),
-                "active": bool(state.active and state.active.bundle_id == bundle_id),
+                "running": running,
+                "active": active,
                 "process_identifiers": sorted(app.pid for app in state.running if app.bundle_id == bundle_id),
                 "scope": "application",
                 "is_browser": bundle_id in BROWSER_BUNDLES or bundle_id == default_browser,
                 "default_browser": bundle_id == default_browser,
             }
+        required = required_workflow_operations(goal)
+        if required and required <= WEB_OPERATIONS:
+            # A web command ending in one installed browser's name has settled the browser, and that tail isn't query text.
+            endings = {bundle: match for bundle, facts in targets.items() if facts.get("is_browser")
+                       for alias in (facts["name"], *facts["aliases"])
+                       if (match := re.search(r"\s+(?:in|using|with)\s+" + re.escape(alias) + r"\s*[.!?]*$", masked, re.I))}
+            if len(endings) == 1:
+                chosen, tail = next(iter(endings.items()))
+                targets = {key: facts for key, facts in targets.items() if not facts.get("is_browser") or key == chosen}
+                trimmed = {key: facts for key, facts in payloads.items() if key == "none" or facts["end"] <= tail.start()}
+                payloads = trimmed if len(trimmed) > 1 else payloads
+            elif (state.active and targets.get(state.active.bundle_id, {}).get("is_browser") and not any(
+                    re.search(r"(?<!\w)" + re.escape(alias) + r"(?!\w)", goal, re.I) for facts in targets.values()
+                    if facts.get("is_browser") for alias in (facts["name"], *facts["aliases"]))):
+                # User preference: with no browser mentioned, the browser in front beats the default.
+                targets = {key: facts for key, facts in targets.items()
+                           if not facts.get("is_browser") or key == state.active.bundle_id}
         for bundle, facts in list(targets.items()):
             if facts.get("is_browser"):
                 for site in SEARCH_SITES:
@@ -283,20 +310,36 @@ class MacDesktop:
                 name = re.sub(r'\s+(?:button|link)$', '', match.group(1), flags=re.I).strip('"“”').casefold()
                 controls = [item for item in state.workflow_targets if item.kind == 'control']
                 exact = [item for item in controls if item.label.casefold() == name]
-                matches = exact or [item for item in controls if name and name in item.label.casefold()]
+                # Whole words only: "click art" must not press "Start".
+                matches = exact or [item for item in controls if name and re.search(
+                    r"(?<!\w)" + re.escape(name) + r"(?!\w)", item.label.casefold())]
                 if len(matches) > 1 or any(item.ambiguous for item in matches):
                     raise DesktopError('More than one matching control, or the page scan is incomplete. '
                                        'Say a unique full button or link name; no click was sent.')
                 # Jev still selects the operation and target; a named click cannot press another control.
                 allowed = {item.id for item in matches}
                 targets = {key: value for key, value in targets.items() if value.get('scope') != 'control' or key in allowed}
+            elif re.search(r'\b(?:click|tap|press|choose)\b', re.sub(QUOTES, ' ', goal), re.I):
+                # Privacy: other click goals send only labels sharing a spoken word, not the whole page.
+                allowed = set([item.id for item in state.workflow_targets
+                               if item.kind == 'control' and requested_click(goal, item.label)][:16])
+                targets = {key: value for key, value in targets.items() if value.get('scope') != 'control' or key in allowed}
         for item in state.interaction_targets:
             if item.command in getattr(self, 'interaction_commands', ()):
                 targets[item.id] = item.provider_target()
-        intent = self.command_intent(goal, targets, state)
+        intent = self.command_intent(goal, targets, state, len(catalog))
+        named = [key for key, facts in targets.items() if facts.get('scope') == 'finder_item' and re.search(
+            r'(?<!\w)' + re.escape(facts['label'].casefold()) + r'(?!\w)', goal.casefold())]
+        file = intent.get('file') or (named[0] if len(named) == 1 else None)
+        if file:
+            # A file named in the command is the only file Jev may select or open.
+            targets = {key: facts for key, facts in targets.items() if facts.get('scope') != 'finder_item' or key == file}
+        elif not required_workflow_operations(goal) & {'SELECT_ITEM', 'OPEN_ITEM'}:
+            # Privacy: filenames leave the Mac only for commands that select or open a file.
+            targets = {key: facts for key, facts in targets.items() if facts.get('scope') != 'finder_item'}
         return SemanticMenu(goal, targets, payloads, intent)
 
-    def command_intent(self, goal, targets, state):
+    def command_intent(self, goal, targets, state, installed):
         """Bind exact named apps and supported workflows; keep arbitrary typing unchanged."""
 
         required = required_workflow_operations(goal)
@@ -309,10 +352,11 @@ class MacDesktop:
             names = [key for key, facts in targets.items() if facts.get('scope') == 'application'
                      and name in {key.casefold(), facts['name'].casefold(), *facts['aliases']}]
             if len(names) != 1:
-                files = [facts for facts in targets.values() if facts.get('scope') == 'finder_item'
+                files = [key for key, facts in targets.items() if facts.get('scope') == 'finder_item'
                          and name in {facts['label'].casefold(), Path(facts['label']).stem.casefold()}]
-                if not names and len(files) == 1 and not files[0]['ambiguous']:
-                    return {'mode':'workflow', 'bundle':'com.apple.finder', 'operations':['SELECT_ITEM', 'OPEN_ITEM', 'STOP', 'UNSUPPORTED']}
+                if not names and len(files) == 1 and not targets[files[0]]['ambiguous']:
+                    return {'mode':'workflow', 'bundle':'com.apple.finder', 'operations':['SELECT_ITEM', 'OPEN_ITEM', 'STOP', 'UNSUPPORTED'],
+                            'file': files[0]}
                 if re.search(r',|\band\b|\bnot\b', name):
                     return {}
                 raise DesktopError('No unique installed app exactly matches the requested name; no app was guessed.')
@@ -346,7 +390,8 @@ class MacDesktop:
             return {'mode':'workflow', 'bundle':state.active.bundle_id,
                     'operations':['PRESS_CONTROL', 'FOCUS_FIELD', 'TYPE_TEXT', 'KEYBOARD_ACTION', 'SCROLL', 'STOP', 'UNSUPPORTED']}
         # Narrow oversized app heads without changing established smaller-catalog typing choices.
-        if 'TYPE_TEXT' in required and state.active and sum(facts.get('scope') == 'application' for facts in targets.values()) > MAX_CHOICE_OPTIONS:
+        # Counts every installed app: privacy pruning must not widen what typing can choose from.
+        if 'TYPE_TEXT' in required and state.active and installed > MAX_CHOICE_OPTIONS:
             typing = re.search(r'\b(?:type|write|dictate|insert)\s+', masked, re.I)
             prefix, suffix = masked[:typing.start()], masked[typing.end():]
             names = [match.group(1).strip(' .!?').casefold() for match in re.finditer(

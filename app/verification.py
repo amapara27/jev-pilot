@@ -55,6 +55,9 @@ def verify_action(desktop: object, action: ActionCandidate, before: object, time
             text = action.parameters["text"]
             expected_value = expected_insertion(original.value, original.selection, text)
             expected_caret = (original.selection[0] + utf16_length(text), 0)
+    if action.kind == "PRESS_CONTROL" and any(item.id == action.parameters["element_id"] and item.url
+                                              for item in before.workflow_targets):
+        timeout_seconds *= 2  # real pages often take longer than 3 s to commit a navigation
     deadline = monotonic() + timeout_seconds
     details = diagnostics if diagnostics is not None else {}
     while True:
@@ -117,6 +120,9 @@ def verify_action(desktop: object, action: ActionCandidate, before: object, time
                     if same_window and state.browser_url != before.browser_url and web_url_matches(previous.url, state.browser_url):
                         details['reason'] = 'link_destination_observed'
                         return True
+                    if same_window and state.browser_url and before.browser_url and state.browser_url != before.browser_url:
+                        details['reason'] = 'link_navigation_observed'  # redirects land elsewhere than the href
+                        return True
                     # A link is verified by its destination, never unrelated editor changes.
                     if monotonic() >= deadline:
                         return False
@@ -130,7 +136,11 @@ def verify_action(desktop: object, action: ActionCandidate, before: object, time
                         details["reason"] = "control_state_changed"
                         return True
                 old_fields = {item.id for item in before.text_fields}
-                if any(item.id not in old_fields for item in state.text_fields):
+                # An AX rebuild also mints new IDs; a real new editor is a new element that took focus or a new window.
+                if any(item.id not in old_fields
+                       and not any(desktop.text.equal(item.element, old.element) for old in before.text_fields)
+                       and (item.focused or not any(desktop.text.equal(item.window, old.window) for old in before.text_fields))
+                       for item in state.text_fields):
                     details["reason"] = "editor_changed"
                     return True
                 if state.document_url and state.document_url != before.document_url:

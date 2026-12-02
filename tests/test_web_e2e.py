@@ -238,7 +238,7 @@ class WebPipelineTests(unittest.TestCase):
 
             desktop, workspace, ax = setup()
             voice_report = root / "voice.json"
-            status = main(["--listen", "--silence-ms", "200", "--report", str(voice_report)], desktop=desktop,
+            status = main(["--listen", "--always-on", "--silence-ms", "200", "--report", str(voice_report)], desktop=desktop,
                           client=WebJev("SEARCH_WEB", site="youtube"), output=io.StringIO(),
                           speech_model=SearchSpeech(), audio_source_factory=FakeMicrophone)
             self.assertEqual(status, 0)

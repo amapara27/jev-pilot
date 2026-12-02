@@ -29,7 +29,7 @@ More complex workflows can stop when Jev Pilot cannot find or verify a required 
 
 You need an Apple Silicon Mac, [uv](https://docs.astral.sh/uv/getting-started/installation/), and a TypeSafe account with a Jev API key. Internet access is needed for Jev decisions and the initial speech-model download. Speech transcription runs locally after the model is cached.
 
-After `jvpilot` is published to PyPI, install it with:
+Install it from PyPI with:
 
 ```sh
 uv tool install --python 3.12 jvpilot
@@ -82,22 +82,28 @@ To skip routine confidence prompts for other supported commands as well, use:
 jvpilot --listen --yes
 ```
 
-These commands always require approval, even with `--yes`: cutting text, closing a tab in browsers other than Safari, pressing Enter outside Notes or TextEdit, and pressing a control you didn't name. Opening and closing Safari tabs never ask. When you ask to click a named control, such as “click the ESPN video,” it is pressed without asking, unless its label sends or commits something, such as Send, Submit, Pay, Checkout, or Sign out. Existing safety blocks and target/result checks remain active; password, payment, purchase, and deletion requests are blocked.
+Approval is only asked for higher-risk actions, even with `--yes`:
+
+- a control whose label or link destination sends, commits, grants, removes or signs in or out, such as Send, Submit, Pay, Checkout, Allow, Accept, Add to cart, Uninstall, Don't Save, Share, Sign in or Sign out;
+- a control you didn't name, and any web-page control you didn't name;
+- any action Jev is unsure about (low confidence), except opening or closing a Safari tab.
+
+Cutting text, pressing Enter and closing tabs no longer ask by themselves, and opening or closing a Safari tab never asks. A named click such as “click the ESPN video” is pressed without asking unless it matches the list above. A link's destination is checked on your Mac, so a harmless-looking “Next” link that goes to a logout page still asks. Safety blocks and result checks stay active: password, payment, purchase and deletion requests, Terminal input, and opening apps, scripts, installers or aliases to them are refused.
 
 Then:
 
-1. Say a command, such as **“open Safari.”**
-2. Pause briefly so Jev Pilot can finish the utterance. The default pause is about 650 ms.
+1. Hold **Right Option** and say a command, such as **“open Safari.”**
+2. Release Right Option to send it. An Option shortcut (Option plus another key) cancels that utterance.
 3. Wait for **“Ready for the next command.”**
-4. Say another command without restarting the listener.
+4. Hold the key again for the next command without restarting the listener.
 
-To control when an utterance starts and ends, run `jvpilot --listen --push-to-talk`. Hold **Right Option** while speaking and release it to finish. An Option shortcut cancels that utterance. Enable **Input Monitoring** for your terminal under **System Settings → Privacy & Security → Input Monitoring** if prompted, then restart the terminal. The same flag works with `--transcribe-only`.
+Push-to-talk is the default, so the microphone only feeds commands while you hold the key. Enable **Input Monitoring** for your terminal under **System Settings → Privacy & Security → Input Monitoring** if prompted, then restart the terminal. To listen continuously and end each utterance after a short pause (about 650 ms) instead, add `--always-on`. `--stream-prefixes` needs `--always-on`. `--transcribe-only` listens continuously unless you add `--push-to-talk`.
 
 `jvpilot --listen --draft` lets Jev start choosing an action during a pause. The listener waits for the exact final transcript and rechecks the target before acting. Use `--no-draft` to compare with decisions made after transcription.
 
 A floating panel shows the transcript, action progress, result, and approval state without taking keyboard focus. Use `--no-status` for Terminal-only feedback.
 
-If a `Y / n` prompt appears, enter `y` to approve or `n` to decline. After a command fails or is declined, the listener normally stays active; speak a fresh command after the result. Queued follow-up commands behind a failure are discarded.
+When approval is needed, the panel shows **Approve** and **Deny** buttons, and Terminal shows a `y/N` prompt; either answer works, and anything typed before the prompt is ignored. Speech while an approval waits is ignored, so answer first. With `--no-status` and no Terminal to ask, the action is denied. After a command fails or is declined, the listener stays active; speak a fresh command after the result. Queued follow-up commands behind a failure are discarded. If five commands are already waiting, a new one is refused (“Busy, say it again”) and listening continues.
 
 Stop by saying **“stop listening,” “stop pilot,”** or **“quit pilot.”** You can also press **Control-C** in Terminal. Stopping cancels pending work before its next action; it cannot undo an action already sent. Run the start command again for a new session.
 
@@ -140,7 +146,7 @@ Text commands need an editable field; select-all also needs existing text. Typin
   <img src="https://raw.githubusercontent.com/amapara27/jev-pilot/main/docs/assets/how-it-works.svg" alt="How Jev Pilot works: you speak, speech is transcribed on your Mac, Jev Pilot looks at the screen, Jev picks an action, a safety check runs, the action happens in the app, and the result is checked before looping back for more steps or getting ready for the next command." width="820">
 </p>
 
-1. **Listen:** your speech is turned into text locally. A pause marks the end of a command.
+1. **Listen:** your speech is turned into text locally. Releasing Right Option marks the end of a command (or a pause, with `--always-on`).
 2. **Look:** Jev Pilot reads what's on screen through macOS Accessibility, the same interface screen readers use. It sees the open apps, text fields, menus and scrollable areas.
 3. **Decide:** Jev receives your command and a short list of the actions currently possible, then picks one. It can only choose from that list.
 4. **Check and act:** local safety rules can block the action or ask for your approval. Jev Pilot then performs the action and confirms that the app actually changed before taking another step.
@@ -167,14 +173,21 @@ Menus must expose supported English labels. Browser tab, history, and zoom contr
 
 An `unsupported` result means no suitable action was available. An `unverified` result means an action may have happened, but Jev Pilot could not confirm it. Check the app before repeating a command, especially note creation or typing.
 
-Speech transcription runs on your Mac. Jev requests send your spoken goal and bounded app/control metadata to TypeSafe. Existing document values and clipboard contents stay local. Session reports contain transcripts and dictated text; review them before sharing.
+Speech transcription runs on your Mac, with the speech model pinned to a fixed version. Each Jev request sends TypeSafe only:
+
+- the command text (with `--draft`, also a partial transcript during a pause);
+- the apps the command could use: apps you name, running and frontmost apps, installed browsers, and eight apps Jev Pilot has built-in names for when they're installed (Finder, Terminal, VS Code, Safari, Chrome, System Settings, Notes and TextEdit). The rest of your installed apps stay local;
+- labels of controls in the focused window. For click commands, only labels that share a word with what you said, at most 16;
+- tab titles for tab commands, and, for commands that select or open a file, the Finder filenames it can see (only the named file when one matches).
+
+Link destinations, full file paths, document text and clipboard contents stay local. Session reports contain transcripts and dictated text; review them before sharing.
 
 **Do not speak passwords, API keys, access tokens, or other credentials.** Spoken goals are sent to TypeSafe and saved in local session reports; credential detection and redaction are not provided. Finder candidate filenames may be sent to TypeSafe, but their full file paths stay local unless you include a path in your spoken goal.
 
 ## Troubleshooting
 
 - **Check speech without desktop actions:** run `jvpilot --transcribe-only`, speak a few phrases, then press Control-C. This does not call Jev or require an API key or Accessibility access.
-- **Commands split too early:** increase the pause, for example `jvpilot --listen --auto-approve-basic --silence-ms 900`. Lower it for faster turn-taking.
+- **Commands split too early:** increase the pause, for example `jvpilot --listen --always-on --auto-approve-basic --silence-ms 900`. Lower it for faster turn-taking.
 - **Quiet speech is missed:** lower `--speech-threshold` slightly from its default `0.012`; raise it if background noise triggers utterances.
 - **Desktop controls are unavailable:** check Accessibility for the same Terminal/Python host used to listen. The app must expose the relevant control or editable field.
 - **An app opens but a workflow stops:** check the result before trying again. Opening, creation, focus, and typing are separate steps.
@@ -233,12 +246,16 @@ python -m scripts.native_matrix                 # run every case once
 python -m scripts.native_matrix --only v0.2 --repeat 3
 python -m scripts.native_matrix --only latency
 python -m scripts.native_matrix --only v0.3     # new editing and named-click checks
+python -m scripts.native_matrix --only sanity   # everything that worked before v0.5
+python -m scripts.native_matrix --only new      # the v0.5 changes
 python -m scripts.native_matrix --voice         # file transcription for historical comparisons
 python -m scripts.native_matrix --live-voice --draft
 python -m scripts.native_matrix --live-voice --push-to-talk
 ```
 
-The matrix opens its own disposable TextEdit document, Safari window and Finder folder, then checks results independently using AppleScript, page events and Accessibility reads. The latency cases move the fixture caret after Jev chooses an insertion and verify that the document stays untouched. Live voice replays synthesized speech at microphone pace and measures from the speech boundary or simulated key release to dispatch completion. The matrix saves results to `.build/native-matrix.json` and exits nonzero if a v0.1 command or latency regression case fails. Leave the Mac alone while it runs, because it moves focus between apps and overwrites your clipboard.
+The matrix opens its own disposable TextEdit document, Safari window and Finder folder, then checks results independently using AppleScript, page events and Accessibility reads. The latency cases move the fixture caret after Jev chooses an insertion and verify that the document stays untouched. Live voice replays synthesized speech at microphone pace and measures from the speech boundary or simulated key release to dispatch completion. It always runs the sanity phase before the new phase, records only the names of privacy problems in live requests (never their content), saves results to `.build/native-matrix.json`, and exits nonzero if any case does not pass. The panel cases move the pointer briefly to click Approve and Deny. Leave the Mac alone while it runs, because it moves focus between apps and uses your clipboard (plain text is restored afterward).
+
+The v0.5 release gate runs everything that needs no live services: dependency pins, compilation, the offline suite compared with a recorded baseline, and the hardening contract in `tests/test_hardening_e2e.py`. Record the baseline once with `python -m scripts.v05_gate --record-baseline`, then run `python -m scripts.v05_gate`. Add `--native` in an Accessibility-trusted Terminal to also run the native matrix. Leave the Mac alone while it runs, because it moves focus between apps and overwrites your clipboard.
 
 See [the architecture guide](docs/ARCHITECTURE.md) for implementation details. Restart the listener after changing code.
 

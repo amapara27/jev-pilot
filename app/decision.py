@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from time import perf_counter_ns
 from typing import Any, Protocol, cast
 
-from typesafe_sdk import Choice, TypeSafeClient, TypeSafeError
+from typesafe_sdk import Choice, RetryPolicy, TypeSafeClient, TypeSafeError
 
 from .models import JevDecision, JSONValue
 from .semantics import SemanticError, SemanticMenu, OPERATIONS
@@ -77,7 +77,7 @@ def build_questions(menu: SemanticMenu) -> dict[str, Choice]:
         "Never guess among ambiguous file names or treat query entry as opening a file. "
         "For website navigation use OPEN_WEBSITE with a browser app and the exact destination span. "
         "For Google/YouTube search use SEARCH_WEB with a website_search target and exact query. "
-        "Choose default_browser=true unless the request explicitly names another browser. "
+        "Use the browser the request names; otherwise the active browser; otherwise default_browser=true. "
         "These operations open a URL directly; app activation and editor typing are unnecessary. "
         "Use remaining_operations and verified_steps to advance, never repeat an effect. "
         "Terminal RUN_COMMAND remains unsupported; never substitute typing or Return. "
@@ -197,10 +197,10 @@ def select_action(
         questions[f'target_{operation}'].criteria = {'none': 'This operation is unavailable for this step.'}
     compatible = {key for operation in questions['operation'].criteria
                   for key in questions[f'target_{operation}'].criteria}
-    # Keep full Finder URLs in the local menu; Jev chooses file IDs and labels.
+    # Keep full Finder and link URLs in the local menu; Jev chooses file IDs and labels.
     targets = {key: {name: value for name, value in facts.items()
                      if not (facts.get("scope") == "application" and name in {"bundle_identifier", "process_identifiers"}
-                             or facts.get("scope") == "finder_item" and name == "url")}
+                             or facts.get("scope") in {"finder_item", "control"} and name == "url")}
                for key, facts in menu.targets.items() if key in compatible}
     # Closed target Choices already encode compatibility; repeating their lists bloats state.
     operations = {operation: {key: value for key, value in facts.items() if key != 'available_targets'}
@@ -220,7 +220,8 @@ def select_action(
             key = (api_key or "").strip()
             if not key:
                 raise JevCallError("A TypeSafe API key is required.")
-            with TypeSafeClient(api_key=key) as owned_client:
+            # A voice command is stale after ~10 s; one retry and a 5 s request cap bound the wait.
+            with TypeSafeClient(api_key=key, retry=RetryPolicy(max_retries=1, timeout=10), timeout=5) as owned_client:
                 response = cast(SystemOneClient, owned_client).system_one(state, questions, model=model)
     except TypeSafeError as error:
         raise _provider_error(error) from error

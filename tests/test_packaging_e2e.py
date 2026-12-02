@@ -51,7 +51,7 @@ class PackagingEndToEnd(unittest.TestCase):
                     self.assertEqual(load_api_key(), 'environment-fixture')
                 for voice in (False, True):
                     output = io.StringIO()
-                    argv = ['--listen', '--silence-ms', '200'] if voice else ['switch to Terminal']
+                    argv = ['--listen', '--always-on', '--silence-ms', '200'] if voice else ['switch to Terminal']
                     status = main([*argv, '--dry-run'], desktop=FakeDesktop(), client=FakeJev(), output=output,
                                   speech_model=FakeSpeechModel(), audio_source_factory=FakeMicrophone)
                     self.assertEqual(status, 0, output.getvalue())

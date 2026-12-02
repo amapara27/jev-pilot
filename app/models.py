@@ -44,9 +44,14 @@ class JevDecision:
     def to_dict(self) -> dict[str, Any]:
         """Return the stable machine-readable decision payload."""
 
+        candidate, semantic = self.selected_candidate.to_dict() if self.selected_candidate else None, self.semantic
+        if candidate and candidate["kind"] == "PRESS_CONTROL":
+            # Link URLs can carry login tokens; safety used them locally, saved reports don't need them.
+            candidate["parameters"].pop("url", None)
+            semantic = {**semantic, "target": {key: value for key, value in semantic["target"].items() if key != "url"}}
         return {
-            "selected_candidate": self.selected_candidate.to_dict() if self.selected_candidate else None,
-            "semantic": self.semantic,
+            "selected_candidate": candidate,
+            "semantic": semantic,
             "probabilities": self.probabilities,
             "factor_confidences": self.factor_confidences,
             "probability_validation": self.probability_validation,

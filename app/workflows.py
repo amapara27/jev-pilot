@@ -6,6 +6,8 @@ from pathlib import Path
 from time import monotonic
 from urllib.parse import unquote, urlparse
 
+from Foundation import NSURL
+
 from .text_input import TextInputError, native_true, COLLECTION_ROLES
 from .web_navigation import normalize_web_url
 
@@ -23,6 +25,12 @@ def file_identity(url):
     parsed = urlparse(str(url or ""))
     if parsed.scheme != "file" or parsed.netloc not in {"", "localhost"} or parsed.query or parsed.fragment:
         return None
+    # Finder exposes file-reference URLs (/.file/id=...), which only Foundation maps to a path.
+    if parsed.path.startswith("/.file/"):
+        native = NSURL.URLWithString_(str(url)).filePathURL()
+        if native is None:
+            return None
+        parsed = urlparse(str(native.absoluteString()))
     try:
         path = Path(unquote(parsed.path)).resolve(strict=True)
         info = path.stat()
@@ -50,12 +58,13 @@ class WorkflowTarget:
     role: str = ""
     sole_selected: bool = False
     expanded: bool | None = None
+    web: bool = False
 
     def provider_target(self):
-        """Build target facts; the outgoing request strips full Finder URLs."""
+        """Build target facts; the outgoing request strips Finder and link URLs (safety reads them locally)."""
 
         return {"scope": "control" if self.kind == "control" else "finder_item", "bundle_identifier": self.bundle_id,
-                "process_identifier": self.pid, "label": self.label, "url": self.url if self.kind == 'item' else None,
+                "process_identifier": self.pid, "label": self.label, "url": self.url, "in_web": self.web,
                 "selected": self.selected, "sole_selected": self.sole_selected, "ambiguous": self.ambiguous,
                 "role": self.role}
 
@@ -124,7 +133,7 @@ class NativeWorkflows:
             error, actions = ax.AXUIElementCopyActionNames(node, None)
             press = error == 0 and "AXPress" in (actions or ())
             available = (enabled_error == 0 and native_true(enabled)) or (enabled_error == -25205 and press)
-            kind, url, identity, value = None, None, None, None
+            kind, url, identity, value, element = None, None, None, None, node
             if bundle == NOTES and role in {"AXTable", "AXOutline", "AXList"}:
                 rows = list(text.read(node, "AXSelectedRows") or ())[:32]
                 selected_notes.extend(rows)
@@ -165,15 +174,28 @@ class NativeWorkflows:
                     kind, (url, identity) = "item", resolved
                     # Finder's AX title/description can include a full private path.
                     label = Path(unquote(urlparse(url).path)).name[:240]
+            if bundle == FINDER and role == "AXTextField" and text.read(node, "AXFilename"):
+                # List view puts the file URL on the name field, but its row holds the selection; sidebars have no filename.
+                row = node
+                for _ in range(3):
+                    row = text.read(row, "AXParent") if row is not None else None
+                    if row is not None and text.read(row, "AXRole") == "AXRow":
+                        break
+                resolved = file_identity(text.read(node, "AXURL"))
+                if (resolved and available and row is not None and text.read(row, "AXRole") == "AXRow"
+                        and text.safe_ancestry(row) and text.settable(row, "AXSelected")):
+                    kind, (url, identity), element, value = "item", resolved, row, None
+                    label = Path(unquote(urlparse(url).path)).name[:240]
             if kind and (window is not None or bundle == FINDER and kind == 'find'):
-                old = next((item for item in self.previous if item.pid == pid and text.equal(item.element, node)), None)
+                old = next((item for item in self.previous if item.pid == pid and text.equal(item.element, element)), None)
                 identifier = old.id if old else f"workflow_{self.next_id}"
                 if not old:
                     self.next_id += 1
-                found.append(WorkflowTarget(identifier, kind, pid, bundle, label, node, window,
-                                            native_true(text.read(node, "AXSelected")), url, identity, value, role=role,
-                                            sole_selected=self.sole_selection(node) if kind == "item" else False,
-                                            expanded=native_true(text.read(node, "AXExpanded")) if kind == "control" and text.read(node, "AXExpanded") is not None else None))
+                found.append(WorkflowTarget(identifier, kind, pid, bundle, label, element, window,
+                                            native_true(text.read(element, "AXSelected")), url, identity, value, role=role,
+                                            sole_selected=self.sole_selection(element) if kind == "item" else False,
+                                            expanded=native_true(text.read(node, "AXExpanded")) if kind == "control" and text.read(node, "AXExpanded") is not None else None,
+                                            web=in_web))
             # Document text and paragraph children never contribute workflow candidates.
             if role in {"AXTextArea", "AXTextField"}:
                 continue
@@ -184,7 +206,12 @@ class NativeWorkflows:
             truncated |= len(children or ()) > max(0, 256 - len(queue) - len(deferred))
             pending = [(child, in_web) for child in list(children or ())[:max(0, 256 - len(queue) - len(deferred))]]
             if role in COLLECTION_ROLES:
-                deferred.extend(pending)
+                # Finder's sidebar comes first in the tree and would spend the scan budget before any file.
+                # ponytail: about ten files fit in the 256-node budget; scan name cells only if that's too few.
+                if bundle == FINDER and role == "AXOutline" and label.casefold() != "sidebar":
+                    deferred.extendleft(reversed(pending))
+                else:
+                    deferred.extend(pending)
             else:
                 queue.extendleft(reversed(pending))
         # Multiple AX representations of the same URL are one item, not duplicate files.

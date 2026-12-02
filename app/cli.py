@@ -10,10 +10,11 @@ import queue
 import select
 import sys
 import tempfile
+import termios
 from pathlib import Path
 from threading import Event, Lock, Thread
 from typing import TextIO
-from time import monotonic
+from time import monotonic, sleep
 
 import ApplicationServices as AX
 from AppKit import NSApplicationActivateIgnoringOtherApps
@@ -37,12 +38,13 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--yes", action="store_true", help="Skip routine confidence prompts; keep risky interactions and unfamiliar controls interactive.")
     parser.add_argument('--auto-approve-basic', action='store_true', help='Skip confidence prompts for app opening/focus and supported web/Finder search; retain all native guards and other approvals.')
     parser.add_argument("--request-accessibility", action="store_true", help="Ask macOS for Accessibility access for this CLI host.")
-    parser.add_argument("--listen", action="store_true", help="Continuously transcribe microphone utterances and send each final transcript to Jev.")
+    parser.add_argument("--listen", action="store_true", help="Hold Right Option to speak a command; release to send it to Jev.")
+    parser.add_argument("--always-on", action="store_true", help="With --listen, keep the microphone open and end each utterance on silence.")
     parser.add_argument("--transcribe-only", action="store_true", help="Listen and print transcripts without calling Jev or controlling the desktop.")
-    parser.add_argument("--stream-prefixes", action="store_true", help="With --listen, queue stable app-opening clauses before EOU; completed effects cannot be taken back.")
+    parser.add_argument("--stream-prefixes", action="store_true", help="With --listen --always-on, queue stable app-opening clauses before EOU; completed effects cannot be taken back.")
     parser.add_argument("--draft", action=argparse.BooleanOptionalAction, default=False,
                         help="With --listen, try a draft Jev decision during a pause.")
-    parser.add_argument("--push-to-talk", action="store_true", help="Hold Right Option to speak, then release it to finish the utterance.")
+    parser.add_argument("--push-to-talk", action="store_true", help="Hold Right Option to speak (the --listen default; also works with --transcribe-only).")
     parser.add_argument('--status', action=argparse.BooleanOptionalAction, default=True,
                         help='Show a floating voice transcript/status panel (use --no-status for Terminal only).')
     parser.add_argument("--silence-ms", type=int, default=650, help="Quiet audio needed to commit an utterance (default: 650 ms).")
@@ -52,36 +54,65 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse and validate flags; --listen is push-to-talk unless --always-on."""
+
+    parser = _parser()
+    args = parser.parse_args(argv)
+    if args.always_on and (args.push_to_talk or not args.listen):
+        parser.error("--always-on requires --listen and cannot be combined with --push-to-talk")
+    if args.stream_prefixes and not (args.listen and args.always_on) or args.stream_prefixes and args.transcribe_only:
+        parser.error("--stream-prefixes requires --listen --always-on without --transcribe-only")
+    if args.push_to_talk and not (args.listen or args.transcribe_only):
+        parser.error("--push-to-talk requires --listen or --transcribe-only")
+    # The microphone only hears speech while the key is held, unless the user opts into always-on.
+    args.push_to_talk = args.push_to_talk or args.listen and not args.always_on
+    return args
+
+
 def _save_report(path: Path, report: dict[str, object]) -> None:
     """Write one compact artifact atomically, including failure outcomes."""
 
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as file:
         temporary = Path(file.name)
-        json.dump(report, file, indent=2, sort_keys=True)
-        file.write("\n")
+        try:
+            json.dump(report, file, indent=2, sort_keys=True)
+            file.write("\n")
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
     os.replace(temporary, path)
 
 
-def _confirm_action(desktop, prompt, *, cancel_event=None):
-    """Allow voice cancellation while waiting, then restore the exact approved process."""
+def _confirm_action(desktop, prompt, *, cancel_event=None, status=None):
+    """Take the first answer from the status panel or Terminal, then restore the exact approved process."""
 
     original = desktop.frontmost()
     if not original:
         return False
     pid = int(original.processIdentifier())
-    if cancel_event is None:
-        answer = input(prompt)
+    terminal = sys.stdin.isatty()
+    if terminal:
+        termios.tcflush(sys.stdin, termios.TCIFLUSH)  # a "y" typed before the prompt must not approve
+    if cancel_event is None and status is None:
+        approved = input(prompt).strip().casefold() == 'y'
     else:
         print(prompt, end='', flush=True)
-        while not cancel_event.is_set():
-            NSRunLoop.currentRunLoop().runUntilDate_(NSDate.date())
-            if select.select([sys.stdin], [], [], 0.05)[0]:
-                answer = sys.stdin.readline()
-                break
-        else:
-            return False
-    if (cancel_event is not None and cancel_event.is_set()) or answer.strip().casefold() != 'y':
+        approved = None
+        while approved is None:
+            if cancel_event is not None and cancel_event.is_set():
+                return False
+            if status is not None:
+                status.pump()
+                approved = status.approval()
+            else:
+                NSRunLoop.currentRunLoop().runUntilDate_(NSDate.date())
+            if approved is None and terminal and select.select([sys.stdin], [], [], 0.05)[0]:
+                approved = sys.stdin.readline().strip().casefold() == 'y'
+            elif approved is None and not terminal:
+                sleep(0.05)
+    if (cancel_event is not None and cancel_event.is_set()) or not approved:
         return False
     current = desktop.frontmost()
     if current and int(current.processIdentifier()) == pid:
@@ -124,7 +155,7 @@ def _voice_session(
     """Run local ASR continuously and hand committed transcripts to one FIFO worker."""
 
     from .speech_model import load_speech_model
-    from .speech_runtime import AudioInputError, StreamingCommands, run_live_asr
+    from .speech_runtime import StreamingCommands, run_live_asr
 
     try:
         model = speech_model if speech_model is not None else load_speech_model()
@@ -216,10 +247,16 @@ def _voice_session(
             if prefix:
                 prefixes.append(text)
                 print(f"\nQueued early: {text}", file=output, flush=True)
-        except queue.Full as error:
-            rejected.append(text)
-            stopping.set()
-            raise AudioInputError("The five-command goal queue is full; listening stopped and this instruction was rejected.") from error
+        except queue.Full:
+            reject(text, 'Busy, say it again', 'Five commands are already waiting; this one was not queued. Still listening.')
+
+    def reject(text, panel, message):
+        """Refuse one utterance without ending the session."""
+
+        rejected.append(text)
+        if not approval_wait.is_set():  # never cover the Approve/Deny buttons
+            status.update('failed', panel)
+        print(f"\n{message}", file=output, flush=True)
 
     stream = StreamingCommands(target_desktop.application_aliases(), commit) if args.stream_prefixes else None
 
@@ -242,6 +279,10 @@ def _voice_session(
             stopping.set()
             return
         if args.transcribe_only:
+            return
+        if approval_wait.is_set():
+            # Speech during an approval is likely about it; running it later would surprise.
+            reject(text, 'Answer the approval first', 'Ignored while an approval is waiting; say it again afterward.')
             return
         if stream is not None:
             stream.final(text)
@@ -274,18 +315,21 @@ def _voice_session(
     def approve(action: ActionCandidate) -> bool:
         """Skip routine confidence prompts with --yes; retain mandatory approvals."""
 
-        if approve_action is not None:
-            return approve_action(action)
-        if args.yes and not requires_confirmation(action):
+        if args.yes and not requires_confirmation(action) and approve_action is None:
             return True
-        if not sys.stdin.isatty():
-            return False
         approval_wait.set()
-        status.update('approval', action.description + ' Enter y or n in Terminal.')
-        status.pump()
-        print(f"Confirm spoken action: {action.description} [y/N] ", end="", file=output, flush=True)
         try:
-            return _confirm_action(target_desktop, '', cancel_event=stopping)
+            if approve_action is not None:
+                return approve_action(action)
+            panel = getattr(status, 'panel', None) is not None
+            if not sys.stdin.isatty() and not panel:
+                print(f"\nDenied: {action.description} needs approval, but there is no Terminal or status panel to ask.",
+                      file=output, flush=True)
+                return False
+            status.update('approval', action.description)
+            status.pump()
+            print(f"Confirm spoken action: {action.description} [y/N] ", end="", file=output, flush=True)
+            return _confirm_action(target_desktop, '', cancel_event=stopping, status=status if panel else None)
         finally:
             approval_wait.clear()
             status.update('working', action.description)
@@ -305,21 +349,27 @@ def _voice_session(
             return
         status.update('working', goal)
         status.pump()
-        result = run_goal(
-            goal,
-            target_desktop,
-            model=args.model,
-            dry_run=args.dry_run,
-            approve=approve,
-            client=client,
-            cancel_event=stopping,
-            allowed_operations={"OPEN_APP", "FOCUS_APP", "STOP"} if prefix else None,
-            intended_bundle=intended_bundle if not prefix else None,
-            stream_app=intended_bundle if prefix else None,
-            auto_approve_basic=args.auto_approve_basic,
-            draft=current_draft,
-            speech_ended_at=speech_ended_at,
-        )
+        try:
+            result = run_goal(
+                goal,
+                target_desktop,
+                model=args.model,
+                dry_run=args.dry_run,
+                approve=approve,
+                client=client,
+                cancel_event=stopping,
+                allowed_operations={"OPEN_APP", "FOCUS_APP", "STOP"} if prefix else None,
+                intended_bundle=intended_bundle if not prefix else None,
+                stream_app=intended_bundle if prefix else None,
+                auto_approve_basic=args.auto_approve_basic,
+                draft=current_draft,
+                speech_ended_at=speech_ended_at,
+                idle=status.pump,
+            )
+        except Exception as caught:
+            # One broken goal must not end the session; report it like any failed run.
+            result = {"goal": goal, "outcome": "failed", "verified": False, "steps": [], "timings_ms": {},
+                      "reason": f"Unexpected error ({type(caught).__name__}): {caught}"}
         if draft_pool is not None:
             result.setdefault("draft", {"status": "none", "wait_ms": 0})
             draft_hits += result["draft"]["status"] == "hit"
@@ -437,11 +487,7 @@ def main(
 ) -> int:
     """Run one text goal or an explicit live voice session; typed mode stays unchanged."""
 
-    args = _parser().parse_args(argv)
-    if args.stream_prefixes and (not args.listen or args.transcribe_only):
-        _parser().error("--stream-prefixes requires --listen without --transcribe-only")
-    if args.push_to_talk and (not (args.listen or args.transcribe_only) or args.stream_prefixes):
-        _parser().error("--push-to-talk requires --listen or --transcribe-only and cannot be combined with --stream-prefixes")
+    args = parse_args(argv)
     if args.request_accessibility:
         trusted = bool(AX.AXIsProcessTrustedWithOptions({AX.kAXTrustedCheckOptionPrompt: True}))
         print(json.dumps({"python_executable": sys.executable, "accessibility_trusted": trusted}, indent=2), file=output)

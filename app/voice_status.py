@@ -3,7 +3,7 @@
 from threading import Lock
 
 import AppKit as Cocoa
-from Foundation import NSDate, NSRunLoop, NSTimer
+from Foundation import NSDate, NSDefaultRunLoopMode, NSRunLoop, NSTimer
 
 
 WIDTH, PAD, ICON, RADIUS = 400, 16, 18, 14
@@ -18,6 +18,26 @@ STATES = {'loading': ('Loading', 'hourglass', 'secondaryLabelColor'),
           'unheard': ('Try again', 'ear', 'secondaryLabelColor'),
           'failed': ('Command stopped', 'exclamationmark.circle.fill', 'systemRedColor'),
           'cancelled': ('Cancelled', 'xmark.circle', 'secondaryLabelColor')}
+
+
+BUTTONS = 32  # height of the Approve/Deny row, shown only while an approval waits
+
+
+class _Button(Cocoa.NSButton):
+    """The panel never becomes key, so the first click must reach the button."""
+
+    def acceptsFirstMouse_(self, event):
+        return True
+
+
+class _Answer(Cocoa.NSObject):
+    """Objective-C target for the buttons; forwards the choice to Python."""
+
+    def approve_(self, sender):
+        self.answer(True)
+
+    def deny_(self, sender):
+        self.answer(False)
 
 
 def label(size, weight, color):
@@ -36,9 +56,12 @@ class VoiceStatus:
         self.panel = self.timer = None
         self.busy = False
         self.shown = None
+        self.answer = None
         if not enabled:
             return
-        Cocoa.NSApplication.sharedApplication()
+        # A bare CLI process may not receive clicks; accessory allows them without a Dock icon or activation.
+        self.app = Cocoa.NSApplication.sharedApplication()
+        self.app.setActivationPolicy_(Cocoa.NSApplicationActivationPolicyAccessory)
         screen = Cocoa.NSScreen.mainScreen().visibleFrame()
         self.width = min(WIDTH, screen.size.width - 32)
         rect = Cocoa.NSMakeRect(screen.origin.x + (screen.size.width - self.width) / 2,
@@ -71,7 +94,15 @@ class VoiceStatus:
         self.detail.setFont_(Cocoa.NSFont.systemFontOfSize_(13))
         self.detail.setTextColor_(Cocoa.NSColor.secondaryLabelColor())
         self.detail.setMaximumNumberOfLines_(3)
-        for view in (self.icon, self.heading, self.brand, self.detail):
+        self.target = _Answer.alloc().init()
+        self.target.answer = self._answer
+        self.buttons = []
+        for title, action, key in (('Deny', 'deny:', '\x1b'), ('Approve', 'approve:', '\r')):
+            button = _Button.buttonWithTitle_target_action_(title, self.target, action)
+            button.setKeyEquivalent_(key)
+            button.setHidden_(True)
+            self.buttons.append(button)
+        for view in (self.icon, self.heading, self.brand, self.detail, *self.buttons):
             content.addSubview_(view)
         self.render()
         self.panel.orderFrontRegardless()
@@ -97,7 +128,21 @@ class VoiceStatus:
             if self.busy and state in {'listening', 'processing', 'unheard', 'cancelled'}:
                 return
             self.busy = state in {'working', 'approval'}
+            if state == 'approval' and self.state != 'approval':
+                self.answer = None  # a click from an earlier approval never carries over
             self.state, self.message = state, message
+
+    def _answer(self, approved):
+        with self.lock:
+            if self.state == 'approval':
+                self.answer = approved
+
+    def approval(self):
+        """The panel's Approve/Deny answer, or None while it waits."""
+
+        with self.lock:
+            answer, self.answer = self.answer, None
+            return answer
 
     def render(self):
         """Apply the latest state on AppKit's thread; full transcripts remain in Terminal."""
@@ -119,17 +164,23 @@ class VoiceStatus:
         self.detail.setStringValue_(compact if len(compact) <= 150 else compact[:147] + '…')
         self.detail.setHidden_(not compact)
         self.detail.setAccessibilityHelp_(message)
-        self.layout(bool(compact))
+        asking = state == 'approval'
+        for button in self.buttons:
+            button.setHidden_(not asking)
+        # Clicks pass through to the app below except while Approve/Deny are shown.
+        self.panel.setIgnoresMouseEvents_(not asking)
+        self.layout(bool(compact), asking)
         self.panel.displayIfNeeded()
 
-    def layout(self, has_detail):
+    def layout(self, has_detail, asking=False):
         """Size the panel to its text, growing upward from a fixed bottom edge."""
 
         text_x = PAD + ICON + 10
         text_width = self.width - text_x - PAD
         detail_height = (self.detail.cell().cellSizeForBounds_(Cocoa.NSMakeRect(0, 0, text_width, 1000)).height
                          if has_detail else 0)
-        height = 14 + (detail_height + 4 if has_detail else 0) + 18 + 14
+        bottom = 14 + (BUTTONS if asking else 0)
+        height = bottom + (detail_height + 4 if has_detail else 0) + 18 + 14
         frame = self.panel.frame()
         if frame.size.height != height:
             frame.size.height = height
@@ -139,7 +190,14 @@ class VoiceStatus:
         self.icon.setFrame_(Cocoa.NSMakeRect(PAD, top, ICON, ICON))
         self.heading.setFrame_(Cocoa.NSMakeRect(text_x, top, text_width - 72, 18))
         self.brand.setFrame_(Cocoa.NSMakeRect(self.width - PAD - 72, top + 1, 72, 16))
-        self.detail.setFrame_(Cocoa.NSMakeRect(text_x, 14, text_width, detail_height))
+        self.detail.setFrame_(Cocoa.NSMakeRect(text_x, bottom, text_width, detail_height))
+        right = self.width - PAD
+        for button in reversed(self.buttons):
+            button.sizeToFit()
+            size = button.frame().size
+            right -= max(size.width, 84)
+            button.setFrame_(Cocoa.NSMakeRect(right, 12, max(size.width, 84), size.height))
+            right -= 8
 
     def pump(self):
         """Keep the panel responsive while the CLI waits for speech or approval."""
@@ -147,6 +205,10 @@ class VoiceStatus:
         if self.panel is not None:
             self.render()
             NSRunLoop.currentRunLoop().runUntilDate_(NSDate.date())
+            # Nothing calls NSApp.run() here, so button clicks must be dispatched by hand.
+            while (event := self.app.nextEventMatchingMask_untilDate_inMode_dequeue_(
+                    Cocoa.NSEventMaskAny, NSDate.distantPast(), NSDefaultRunLoopMode, True)) is not None:
+                self.app.sendEvent_(event)
 
     def close(self):
         """Release the timer and panel on every session exit."""

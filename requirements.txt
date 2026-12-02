@@ -1,4 +1,4 @@
-typesafe-sdk==0.7.0
+typesafe-sdk==0.7.6
 python-dotenv>=1.0,<2.0
 pyobjc-framework-Cocoa==12.2.2
 pyobjc-framework-ApplicationServices==12.2.2

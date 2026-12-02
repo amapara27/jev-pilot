@@ -15,9 +15,15 @@ from scripts.native_matrix import cases
 OPERATIONS = {"type_text": {"TYPE_TEXT"}, "open_app": set(), "open_website": {"OPEN_WEBSITE"},
               "google_search": {"SEARCH_WEB"}, "finder_search": {"SEARCH"},
               "caret_drift_validation": {"TYPE_TEXT"}, "caret_drift_executor": {"TYPE_TEXT"},
-              "named_link": {"PRESS_CONTROL"}, "named_button": {"PRESS_CONTROL"}, "ambiguous_click": {"PRESS_CONTROL"}}
-MANDATORY_APPROVAL = {"cut", "close_tab"}
-# User preference: these never prompt in Safari, even at low confidence.
+              "named_link": {"PRESS_CONTROL"}, "named_button": {"PRESS_CONTROL"}, "ambiguous_click": {"PRESS_CONTROL"},
+              "switch_app": set(), "youtube_search": {"SEARCH_WEB"}, "cancel_mid_jev": {"TYPE_TEXT"},
+              "click_labels_private": {"PRESS_CONTROL", "TYPE_TEXT"}, "runnable_file": {"SELECT_ITEM", "OPEN_ITEM"},
+              **{name: {"PRESS_CONTROL"} for name in (
+                  "rebuild_unverified", "link_redirect", "link_slow", "whole_word_click", "committing_label",
+                  "disguised_logout", "panel_deny", "panel_approve")}}
+# v0.5 S2: no command asks by name any more (was cut and close_tab); low confidence still asks.
+MANDATORY_APPROVAL = set()
+# User preference (reconfirmed 2026-12-02): new/close tab never prompt in Safari, even at low confidence.
 SAFARI_UNPROMPTED = {"new_tab", "close_tab"}
 
 
@@ -38,8 +44,12 @@ class MatrixRoutingEndToEnd(unittest.TestCase):
             with self.subTest(case.name):
                 commands = command_actions(case.goal)
                 required = required_workflow_operations(case.goal)
-                self.assertFalse(blocked_goal(case.goal))
-                if case.name in OPERATIONS:
+                self.assertEqual(blocked_goal(case.goal), case.blocked)
+                if case.blocked:
+                    continue
+                if case.name == "type_then_enter":
+                    self.assertEqual((commands, required), (["enter"], {"TYPE_TEXT", "KEYBOARD_ACTION"}))
+                elif case.name in OPERATIONS:
                     self.assertEqual(required, OPERATIONS[case.name])
                     self.assertEqual(commands, [])
                 else:
@@ -51,7 +61,7 @@ class MatrixRoutingEndToEnd(unittest.TestCase):
 
     def test_risky_commands_ask_except_safari_tabs_and_terminal_input_is_denied(self):
         for case in cases():
-            if case.name in OPERATIONS:
+            if case.name in OPERATIONS or case.blocked:
                 continue
             with self.subTest(case.name):
                 # Chrome shows the general rules; Safari tab commands are the only exemption.
@@ -68,8 +78,9 @@ class MatrixRoutingEndToEnd(unittest.TestCase):
             self.assertEqual(disposition(interaction(command, "com.apple.Terminal"), 1.0), "deny")
 
     def test_requested_clicks_skip_prompts_except_committing_labels(self):
-        def press(goal, label, bundle="com.apple.Safari"):
-            menu = SemanticMenu(goal, {"control_0": {"scope": "control", "label": label, "bundle_identifier": bundle}},
+        def press(goal, label, bundle="com.apple.Safari", url=None):
+            menu = SemanticMenu(goal, {"control_0": {"scope": "control", "label": label, "bundle_identifier": bundle,
+                                                     "url": url, "in_web": url is not None}},
                                 {"none": {"id": "none"}})
             return menu.resolve("PRESS_CONTROL", "control_0", "none")[1]
 
@@ -83,9 +94,16 @@ class MatrixRoutingEndToEnd(unittest.TestCase):
             ('type "click" here', "ESPN video", "confirm"),  # quoted words aren't a click request
             ("open the ESPN video", "ESPN video", "confirm"),  # no click request: unfamiliar control asks
             ("press New Document", "Perform Unknown Task", "confirm"),  # pressed control isn't the one named
+            ("click Allow", "Allow", "confirm"),  # v0.5 S3: permission grants commit
+            ("click Add to cart", "Add to cart", "confirm"),
         ]:
             with self.subTest(goal=goal):
                 self.assertEqual(disposition(press(goal, label), 0.5), expected)
+        # v0.5 S4: a link's local destination is checked like its label, and never reaches Jev.
+        for url, expected in [("https://example.com/page/2", "allow"), ("https://example.com/logout", "confirm"),
+                              ("https://example.com/account/delete", "deny")]:
+            with self.subTest(url=url):
+                self.assertEqual(disposition(press("click Next", "Next", url=url), 0.99), expected)
         self.assertEqual(disposition(press("click Cancel", "Cancel", "com.apple.Terminal"), 1.0), "deny")
 
 
