@@ -89,7 +89,7 @@ def prepare_draft(goal, desktop, submit, *, model, client):
     desktop.named_click = 'PRESS_CONTROL' in required
     desktop.interaction_commands, ordered, _ = _goal_commands(goal, required)
     before = desktop.snapshot()
-    if required - WEB_OPERATIONS and not before.ax_trusted:
+    if required - WEB_OPERATIONS and not before.ax_trusted or before.editor_diagnostics.get('front_app_check') == 'disagreed':
         return None
     menu, state = _decision_inputs(before, desktop.semantic_menu(goal, before), required, required, ordered or None)
     return DraftDecision(goal, before, menu, submit(_select, goal, state, menu, model, client), created_at)
@@ -239,6 +239,9 @@ def run_goal(
                 menu, state = _decision_inputs(before, menu, required, required - verified_operations,
                                                ordered[command_index:] if ordered else None, inserted_field)
             report["observed_app"] = before.active.name if before.active else None
+            if before.editor_diagnostics.get("front_app_check") == "disagreed":
+                raise DesktopError("macOS gave two different answers about which app is in front; no request or effect was sent. "
+                                   "Click the window you want and say it again.")
             report["accessibility_trusted"] = before.ax_trusted
             report["editor_readiness"] = editor_readiness(before)
             report["target_ids"], report["payload_ids"] = list(menu.targets), list(menu.payloads)
@@ -309,7 +312,8 @@ def run_goal(
                 return report
             if action is None:
                 report["outcome"] = "unsupported"
-                report["reason"] = "No executable grounded target is available for the selected operation."
+                report["reason"] = (f"Nothing in {before.active.name if before.active else 'the app in front'} (the app in front) "
+                                    "matches this command; no effect was sent.")
                 return report
             if ordered and action.kind in {'TYPE_TEXT', 'KEYBOARD_ACTION', 'SCROLL'}:
                 selected = 'TYPE_TEXT' if action.kind == 'TYPE_TEXT' else action.parameters['command']
@@ -443,7 +447,11 @@ def run_goal(
                 if required == {'PRESS_CONTROL'} and re.fullmatch(r'\s*(?:click|tap|press|choose)(?:\s+on)?\s+(?!.*\b(?:and|then)\b).+', goal, re.I):
                     report.update(outcome='completed', completion_scope='single_control')
                     return report
-                if diagnostics["reason"] == "editor_changed" and len(observations[-1].text_fields) == 1:
+                if diagnostics["reason"] == "new_window_observed" and required == {"PRESS_CONTROL"} and not re.search(
+                        r"\b(?:click|tap|press|choose)\b", goal, re.I):
+                    report.update(outcome="completed", completion_scope="new_document")
+                    return report
+                if diagnostics["reason"] in {"editor_changed", "new_window_observed"} and len(observations[-1].text_fields) == 1:
                     prepared_field = observations[-1].text_fields[0]
             verified_operations.add(action.kind)
             if action.kind == 'TYPE_TEXT' and commands:

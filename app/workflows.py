@@ -14,8 +14,9 @@ from .web_navigation import normalize_web_url
 
 NOTES = "com.apple.Notes"
 FINDER = "com.apple.finder"
-# Only menus that hold scoped workflow commands are opened (Notes New Note, Finder Open and Search).
-WORKFLOW_MENUS = {NOTES: {"file"}, FINDER: {"file", "edit"}}
+TEXTEDIT = "com.apple.TextEdit"
+# Only menus that hold scoped workflow commands are opened (Notes New Note, Finder Open and Search, TextEdit New).
+WORKFLOW_MENUS = {NOTES: {"file"}, FINDER: {"file", "edit"}, TEXTEDIT: {"file"}}
 WORKFLOW_KINDS = {"CREATE_NOTE", "PREPARE_SEARCH", "SEARCH", "SELECT_ITEM", "OPEN_ITEM", "PRESS_CONTROL"}
 
 
@@ -59,6 +60,7 @@ class WorkflowTarget:
     sole_selected: bool = False
     expanded: bool | None = None
     web: bool = False
+    windows: tuple = field(default=(), compare=False, repr=False)  # open windows before TextEdit's File > New
 
     def provider_target(self):
         """Build target facts; the outgoing request strips Finder and link URLs (safety reads them locally)."""
@@ -99,7 +101,7 @@ class NativeWorkflows:
         text, ax = self.text, self.text.ax
         menu_error, menu = ax.AXUIElementCopyAttributeValue(application, 'AXMenuBar', None)
         self.diagnostics = {'menu_bar_ax_error': int(menu_error), 'query_field_checks': []}
-        queue = deque((node, False) for node in ([menu, window] if bundle == FINDER else [window, menu]))
+        queue = deque((node, False) for node in ([menu, window] if bundle in {FINDER, TEXTEDIT} else [window, menu]))
         deferred = deque()
         visited, found, selected_notes = [], [], []
         truncated = False
@@ -153,7 +155,9 @@ class NativeWorkflows:
                         kind = 'control'
                     else:
                         kind = None
-                if bundle == NOTES and label.casefold() == "new note":
+                if bundle == TEXTEDIT and role == "AXMenuItem" and label.casefold() == "new":
+                    kind, label = "control", "New Document"
+                elif bundle == NOTES and label.casefold() == "new note":
                     kind = "new_note"
                 elif bundle == FINDER and label.casefold() in {"find", "find…", "find...", "search"}:
                     # Newer Finder moved File > Find (⌘F) to Edit > Search.
@@ -186,7 +190,8 @@ class NativeWorkflows:
                         and text.safe_ancestry(row) and text.settable(row, "AXSelected")):
                     kind, (url, identity), element, value = "item", resolved, row, None
                     label = Path(unquote(urlparse(url).path)).name[:240]
-            if kind and (window is not None or bundle == FINDER and kind == 'find'):
+            new_document = kind == "control" and role == "AXMenuItem"
+            if kind and (window is not None or bundle == FINDER and kind == 'find' or new_document):
                 old = next((item for item in self.previous if item.pid == pid and text.equal(item.element, element)), None)
                 identifier = old.id if old else f"workflow_{self.next_id}"
                 if not old:
@@ -195,9 +200,12 @@ class NativeWorkflows:
                                             native_true(text.read(element, "AXSelected")), url, identity, value, role=role,
                                             sole_selected=self.sole_selection(element) if kind == "item" else False,
                                             expanded=native_true(text.read(node, "AXExpanded")) if kind == "control" and text.read(node, "AXExpanded") is not None else None,
-                                            web=in_web))
+                                            web=in_web, windows=tuple(text.read(application, "AXWindows") or ()) if new_document else ()))
             # Document text and paragraph children never contribute workflow candidates.
             if role in {"AXTextArea", "AXTextField"}:
+                continue
+            # TextEdit's submenus (Open Recent) hold file names, never the New command.
+            if bundle == TEXTEDIT and role == "AXMenuItem":
                 continue
             # Closed menus report no visible children, so only collections/scroll areas prefer them (as in text_input).
             children = text.read(node, "AXVisibleChildren") if role in COLLECTION_ROLES or role == "AXScrollArea" else None
@@ -221,9 +229,12 @@ class NativeWorkflows:
             if key not in deduplicated or item.selected:
                 deduplicated[key] = item
         found = list(deduplicated.values())
+        # TextEdit's open panel repeats New Document as a button; the menu command is the one offer.
+        if any(item.kind == "control" and item.role == "AXMenuItem" for item in found):
+            found = [item for item in found if item.kind != "control" or item.role == "AXMenuItem" or item.label != "New Document"]
         counts = Counter((item.kind, item.label.casefold()) for item in found if item.kind in {'item', 'control'})
         found = [replace(item, ambiguous=counts[(item.kind, item.label.casefold())] > 1
-                         or (web_controls and item.kind == 'control' and bool(queue or deferred or truncated)))
+                         or (web_controls and item.kind == 'control' and item.role != 'AXMenuItem' and bool(queue or deferred or truncated)))
                  if item.kind in {'item', 'control'} else item for item in found]
         self.previous = tuple(found)
         self.diagnostics.update(visited_nodes=len(visited), scan_limit_reached=bool(queue or deferred or truncated),

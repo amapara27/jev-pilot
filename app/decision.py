@@ -10,7 +10,7 @@ from typing import Any, Protocol, cast
 from typesafe_sdk import Choice, RetryPolicy, TypeSafeClient, TypeSafeError
 
 from .models import JevDecision, JSONValue
-from .semantics import SemanticError, SemanticMenu, OPERATIONS
+from .semantics import SemanticError, SemanticMenu, OPERATIONS, PREPARATION_OPERATIONS
 from .web_navigation import WEB_OPERATIONS
 
 
@@ -188,6 +188,8 @@ def select_action(
             withheld.add('TYPE_TEXT')
     if remaining & {"CREATE_NOTE", "PRESS_CONTROL"}:
         withheld.add("TYPE_TEXT")
+    if "PRESS_CONTROL" in remaining and menu.intent.get('bundle') == 'com.apple.TextEdit':
+        withheld.add("FOCUS_FIELD")  # no editor is the right one until the new document exists
     if "SEARCH" in remaining:
         withheld.update({"SELECT_ITEM", "OPEN_ITEM"})
     if remaining and remaining <= WEB_OPERATIONS:
@@ -265,6 +267,10 @@ def select_action(
             "choices": selected, "factor_confidences": confidences,
             "probabilities": probabilities, "probability_validation": validation, **metadata,
         }) from error
+    # Before TextEdit's new document exists, carrying the text or "none" has the same effect; typing is judged at its own step.
+    judged = [value for name, value in confidences.items()
+              if name != "payload" or menu.intent.get("bundle") != "com.apple.TextEdit"
+              or selected["operation"] not in PREPARATION_OPERATIONS - {"FOCUS_FIELD"}]
     usage = getattr(response, "usage", None)
     return JevDecision(
         selected_candidate=action,
@@ -273,7 +279,7 @@ def select_action(
         factor_confidences=confidences,
         # Independent factor confidences are not a joint probability; never multiply
         # or average them into a claim of stronger certainty.
-        confidence=min(confidences.values()),
+        confidence=min(judged),
         model=str(getattr(response, "model", "unknown")),
         request_id=getattr(response, "request_id", None),
         input_tokens=getattr(usage, "input_tokens", None),

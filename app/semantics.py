@@ -7,7 +7,7 @@ import re
 from urllib.parse import urlsplit
 
 from .models import ActionCandidate, JSONValue
-from .web_navigation import WEB_OPERATIONS, navigation_spans, normalize_web_url, search_url, suffix_search_span
+from .web_navigation import SITE_FIRST_SEARCH, WEB_OPERATIONS, navigation_spans, normalize_web_url, search_url, suffix_search_span
 from .interactions import PATTERNS, QUOTES, command_actions, action_operation
 
 
@@ -295,7 +295,7 @@ def required_workflow_operations(goal: str) -> set[str]:
 
     command = re.sub(r'"(?:\\.|[^"\\])*"|“[^”]*”|(?<!\w)\x27[^\x27]*\x27(?!\w)', lambda match: " " * len(match.group()), goal)
     typing = re.search(r"\b(?:type|write|dictate|insert)\s+", command, re.IGNORECASE)
-    search = re.search(r"\b(?:google\s+|search\s+(?:(?:the\s+)?web|google|youtube)(?:\s+for)?\s+)", command, re.IGNORECASE)
+    search = re.search(SITE_FIRST_SEARCH + r"|\b(?:google\s+|search\s+(?:(?:the\s+)?web|google|youtube)(?:\s+for)?\s+)", command, re.IGNORECASE)
     web_search = search is not None and (typing is None or search.start() < typing.start())
     suffix = suffix_search_span(goal)
     web_search = web_search or suffix is not None

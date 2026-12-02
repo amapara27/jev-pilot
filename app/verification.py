@@ -78,10 +78,10 @@ def verify_action(desktop: object, action: ActionCandidate, before: object, time
             return True
         if state.active and state.active.bundle_id == expected_bundle:
             if action.kind in {"OPEN_APP", "FOCUS_APP"}:
-                finder_ready = (expected_bundle == 'com.apple.finder' and action.parameters.get('continue_workflow')
-                                and any(item.kind == 'find' for item in state.workflow_targets))
-                # Finder's observed Find menu can prepare search without an existing window.
-                if state.focused_window_available or finder_ready or not (action.parameters.get("continue_typing") or action.parameters.get("continue_workflow")):
+                menu_ready = action.parameters.get('continue_workflow') and any(
+                    item.kind == 'find' or item.kind == 'control' and item.role == 'AXMenuItem' for item in state.workflow_targets)
+                # Finder's Find menu and TextEdit's New menu work without an existing window.
+                if state.focused_window_available or menu_ready or not (action.parameters.get("continue_typing") or action.parameters.get("continue_workflow")):
                     details["reason"] = "app_ready"
                     return True
             elif action.kind == "CREATE_NOTE":
@@ -113,6 +113,17 @@ def verify_action(desktop: object, action: ActionCandidate, before: object, time
             elif action.kind == "PRESS_CONTROL":
                 details["reason"] = "control_effect_unobserved"
                 previous = next(item for item in before.workflow_targets if item.id == action.parameters["element_id"])
+                if previous.role == "AXMenuItem":
+                    # TextEdit's File > New proves itself with a window that wasn't open before, holding an editor.
+                    window = desktop.text.read(desktop.text.application(previous.pid), "AXFocusedWindow")
+                    if (window is not None and not any(desktop.text.equal(window, old) for old in previous.windows)
+                            and any(desktop.text.equal(item.window, window) for item in state.text_fields)):
+                        details["reason"] = "new_window_observed"
+                        return True
+                    if monotonic() >= deadline:
+                        return False
+                    sleep(0.05)
+                    continue
                 current = next((item for item in state.workflow_targets if item.id == previous.id), None)
                 application = desktop.text.application(previous.pid)
                 same_window = desktop.text.equal(desktop.text.read(application, 'AXFocusedWindow'), previous.window)

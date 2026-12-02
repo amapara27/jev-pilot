@@ -21,17 +21,19 @@ MENU_LABELS = {
     'reopen_tab': {'reopen closed tab', 'reopen last closed tab'},
     'next_tab': {'show next tab', 'select next tab'},
     'previous_tab': {'show previous tab', 'select previous tab'},
-    'back': {'back'}, 'forward': {'forward'}, 'reload': {'reload', 'reload page'},
+    'back': {'back'}, 'forward': {'forward'}, 'reload': {'reload', 'reload page', 'reload this page'},
     'address_bar': {'open location', 'open location…', 'open location...'},
     'zoom_in': {'zoom in'}, 'zoom_out': {'zoom out'}, 'reset_zoom': {'actual size'},
 }
 TEXT_COMMANDS = {'select_all', 'copy', 'cut', 'paste', 'undo', 'redo', 'enter', 'delete_last_word', 'new_paragraph'}
 BROWSER_COMMANDS = set(MENU_LABELS) - TEXT_COMMANDS - {'find'}
 WINDOW_COMMANDS = {'minimize': 'AXMinimized', 'maximize': 'AXFullScreen'}
-MENU_BRANCHES = {'file': {'new_tab', 'close_tab', 'address_bar'},
+MENU_BRANCHES = {'file': {'new_tab', 'close_tab', 'address_bar', 'reopen_tab'},
                  'edit': TEXT_COMMANDS | {'find'},
                  'view': {'zoom_in', 'zoom_out', 'reset_zoom', 'reload'},
                  'history': {'back', 'forward', 'reopen_tab'},
+                 # Chrome and Helium keep tab commands in a Tab(s) menu that also lists page titles.
+                 'tab': {'next_tab', 'previous_tab'}, 'tabs': {'next_tab', 'previous_tab'},
                  'window': {'next_tab', 'previous_tab'}}
 PATTERNS = [
     ('minimize', r'minimi[zs]e'), ('maximize', r'(?:maximi[zs]e|enter\s+full\s*screen)'),
@@ -185,12 +187,13 @@ class NativeInteractions:
         menu_error, menu = ax.AXUIElementCopyAttributeValue(application, 'AXMenuBar', None)
         self.diagnostics['menu_bar_ax_error'] = int(menu_error)
         # Page widgets can expose the same tab/zoom roles as browser controls.
-        queue = deque((node, False) for node in ([menu, window] if branches else [window]))
+        # Page titles appear as items of the History, Tab and Window menus, so a command counts only in its own menu.
+        queue = deque((node, False, None) for node in ([menu, window] if branches else [window]))
         deferred = deque()
         deadline = monotonic() + 0.5
         text.scan_deadline = deadline
         while (queue or deferred) and len(visited) < 256 and monotonic() < deadline:
-            node, in_webpage = (queue or deferred).popleft()
+            node, in_webpage, branch = (queue or deferred).popleft()
             if node is None or any(text.equal(node, old) for old in visited):
                 continue
             visited.append(node)
@@ -209,8 +212,10 @@ class NativeInteractions:
                     and len(tabs) < 64 and not any(text.equal(node, tab) for tab, _ in tabs)):
                 tabs.append((node, native_true(text.read(node, 'AXSelected')) or native_true(text.read(node, 'AXValue'))))
             label = str(text.read(node, 'AXTitle') or text.read(node, 'AXDescription') or '')[:240].casefold().strip()
-            if role == 'AXMenuBarItem' and label not in branches:
-                continue
+            if role == 'AXMenuBarItem':
+                if label not in branches:
+                    continue
+                branch = label
             if not in_webpage and role in {'AXButton', 'AXPopUpButton', 'AXTextField'} and 'zoom' in label:
                 match = re.fullmatch(r'\s*(\d+(?:\.\d+)?)\s*%\s*', str(text.read(node, 'AXValue') or text.read(node, 'AXValueDescription') or ''))
                 if match:
@@ -229,6 +234,8 @@ class NativeInteractions:
                 error, actions = ax.AXUIElementCopyActionNames(node, None)
                 if error == 0 and 'AXPress' in (actions or ()):
                     for command, labels in MENU_LABELS.items():
+                        if branch is not None and command not in MENU_BRANCHES[branch]:
+                            continue
                         if label in labels or command in {'undo', 'redo'} and label.startswith(command + ' '):
                             menus.setdefault(command, []).append((node, label))
             if role == 'AXScrollArea':
@@ -237,14 +244,14 @@ class NativeInteractions:
                     areas.append(node)
             if role not in {'AXTextArea', 'AXTextField', 'AXTable', 'AXList', 'AXOutline'}:
                 children = text.read(node, 'AXChildren') or ()
-                pending = [(child, in_webpage or role == 'AXWebArea')
+                pending = [(child, in_webpage or role == 'AXWebArea', branch)
                            for child in list(children)[:max(0, 256 - len(queue) - len(deferred))]]
                 if role == 'AXWebArea':
                     deferred.extend(pending)
                 elif not commands or set(commands) - WINDOW_COMMANDS.keys():
                     queue.extendleft(reversed(pending))
             if len(visited) == 128 and not any(text.equal(window, old) for old in visited):
-                queue.appendleft((window, False))
+                queue.appendleft((window, False, None))
         candidates = []
         self.diagnostics.update(visited_nodes=len(visited), scan_limit_reached=bool(queue or deferred),
                                 menu_command_count=len(menus), scroll_area_count=len(areas), tab_count=len(tabs))
@@ -278,6 +285,7 @@ class NativeInteractions:
                     add('new_paragraph', editor.element)
                 if text.settable(editor.element, 'AXSelectedTextRange') and last_word_range(editor):
                     add('delete_last_word', editor.element)
+        from .web_navigation import BROWSER_BUNDLES
         if not terminal:
             for command, items in menus.items():
                 if commands and command not in commands:
@@ -291,7 +299,6 @@ class NativeInteractions:
                 if command in {'copy', 'cut'} and (not editor.selection or not editor.selection[1]):
                     continue
                 if command in BROWSER_COMMANDS:
-                    from .web_navigation import BROWSER_BUNDLES
                     if state.active.bundle_id not in BROWSER_BUNDLES:
                         continue
                 clipboard_text = None
@@ -305,7 +312,16 @@ class NativeInteractions:
                     clipboard_text = value
                 add(command, items[0][0], menu_label=items[0][1], clipboard_count=clipboard_count,
                     clipboard_text=clipboard_text)
-            if state.active.bundle_id == 'com.apple.Safari':
+            if state.active.bundle_id in BROWSER_BUNDLES:
+                selected_tabs = [tab for tab, selected in tabs if selected]
+                if 'close_tab' in commands and 'close_tab' not in menus and len(selected_tabs) == 1:
+                    # Helium has no Close Tab menu item; its selected tab carries the only Close button.
+                    closers = [child for child in list(text.read(selected_tabs[0], 'AXChildren') or ())[:8]
+                               if text.read(child, 'AXRole') == 'AXButton'
+                               and str(text.read(child, 'AXTitle') or text.read(child, 'AXDescription') or '').casefold() in {'close', 'close tab'}
+                               and 'AXPress' in (ax.AXUIElementCopyActionNames(child, None)[1] or ())]
+                    if len(closers) == 1:
+                        add('close_tab', closers[0], menu_label='close tab')
                 for tab, selected in tabs:
                     error, actions = ax.AXUIElementCopyActionNames(tab, None)
                     if not selected and error == 0 and 'AXPress' in (actions or ()):

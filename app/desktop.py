@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 from time import monotonic
 
-from AppKit import NSWorkspace, NSWorkspaceOpenConfiguration
+from AppKit import NSApplicationActivationPolicyRegular, NSWorkspace, NSWorkspaceOpenConfiguration
 from ApplicationServices import kAXErrorNoValue
 from Foundation import NSDate, NSRunLoop, NSBundle, NSURL
 
@@ -15,7 +15,7 @@ from .models import ActionCandidate
 from .decision import MAX_CHOICE_OPTIONS
 from .semantics import SemanticMenu, extract_payloads, requested_click, required_workflow_operations
 from .text_input import NativeText, TextField, TextInputError
-from .workflows import NativeWorkflows, WorkflowTarget, WORKFLOW_KINDS, file_identity
+from .workflows import NativeWorkflows, WorkflowTarget, WORKFLOW_KINDS, TEXTEDIT, file_identity
 from .verification import selected_notes
 from .app_catalog import APP_ALIASES, APPLICATION_ROOTS, discover_applications
 from .web_navigation import BROWSER_BUNDLES, SEARCH_SITES, WEB_OPERATIONS, browser_url, normalize_web_url
@@ -116,10 +116,40 @@ class MacDesktop:
         NSRunLoop.currentRunLoop().runUntilDate_(NSDate.date())
         return self.workspace.frontmostApplication()
 
+    def keyboard_app_pid(self):
+        """Ask Accessibility which app has the keyboard, independently of NSWorkspace's cached front app."""
+
+        ax = self.text.ax
+        if not all(hasattr(ax, name) for name in ('AXUIElementCreateSystemWide', 'AXUIElementGetPid')):
+            return None
+        system = ax.AXUIElementCreateSystemWide()  # no timeout here: on this element it would change every AX call
+        error, focused = ax.AXUIElementCopyAttributeValue(system, 'AXFocusedApplication', None)
+        if error != 0 or focused is None:
+            return None
+        error, pid = ax.AXUIElementGetPid(focused, None)
+        return int(pid) if error == 0 else None
+
+    def checked_frontmost(self):
+        """Refresh the front app until both macOS readings agree; report a disagreement that lasts."""
+
+        deadline = monotonic() + 0.5
+        while True:
+            native = self.frontmost()
+            pid = self.keyboard_app_pid()
+            if native is None or pid is None or pid == int(native.processIdentifier()):
+                return native, 'agreed'
+            if monotonic() >= deadline:
+                break
+            NSRunLoop.currentRunLoop().runUntilDate_(NSDate.dateWithTimeIntervalSinceNow_(0.05))
+        # A background panel such as Spotlight can hold the keyboard without being an app the user switched to.
+        regular = any(int(app.processIdentifier()) == pid and app.activationPolicy() == NSApplicationActivationPolicyRegular
+                      for app in self.workspace.runningApplications())
+        return native, 'disagreed' if regular else 'panel'
+
     def snapshot(self) -> DesktopState:
         """Observe native app/window facts and bounded, locally retained AX editors."""
 
-        frontmost = self.frontmost()
+        frontmost, front_app_check = self.checked_frontmost()
         if frontmost is None:
             raise DesktopError("No frontmost application is available.")
         active = self._app(frontmost)
@@ -128,7 +158,7 @@ class MacDesktop:
         trusted = bool(ax.AXIsProcessTrusted())
         focused = False
         fields = ()
-        diagnostics = {}
+        diagnostics = {'front_app_check': front_app_check}
         workflow_targets, document_url, current_browser_url = (), None, None
         if trusted:
             application = self.text.application(active.pid)
@@ -149,8 +179,8 @@ class MacDesktop:
                 document_url = resolved[0] if resolved else None
                 if active.bundle_id in BROWSER_BUNDLES or active.bundle_id == self.default_browser():
                     current_browser_url = browser_url(self.text, window)
-            elif active.bundle_id == 'com.apple.finder' and error in {0, kAXErrorNoValue}:
-                # Finder can be frontmost on the desktop with no window; its Find menu still exists.
+            elif active.bundle_id in {'com.apple.finder', TEXTEDIT} and error in {0, kAXErrorNoValue}:
+                # Finder and TextEdit can be frontmost with no window; their Find and New menus still exist.
                 self.text.diagnostics = {}
                 workflow_targets = self.workflows.scan(active.pid, active.bundle_id, application, None)
                 diagnostics.update(self.text.diagnostics)
@@ -301,8 +331,10 @@ class MacDesktop:
                 controls[kind] = matches[0].id
         if state.active and state.active.bundle_id in targets:
             targets[state.active.bundle_id]["workflow_controls"] = controls
+        new_document = re.search(r'\bnew\s+document\b', masked, re.I)
         for item in state.workflow_targets:
-            if item.kind in {"item", "control"}:
+            # TextEdit's File > New is offered only to commands asking for a new document.
+            if item.kind == "item" or item.kind == "control" and (item.role != "AXMenuItem" or new_document):
                 targets[item.id] = item.provider_target()
         if getattr(self, 'named_click', False):
             match = re.fullmatch(r'\s*(?:click|tap|press|choose)(?:\s+on)?\s+(?:the\s+)?(.+?)\s*[.!?]?\s*', goal, re.I)
@@ -385,6 +417,8 @@ class MacDesktop:
                 operations.update({'PREPARE_SEARCH', 'SEARCH', 'SELECT_ITEM', 'OPEN_ITEM'})
             else:
                 operations.update({'PRESS_CONTROL', 'TYPE_TEXT', 'KEYBOARD_ACTION', 'SCROLL'})
+                # These do exactly what the _FOR_WORKFLOW forms do here and would only split Jev's confidence.
+                operations -= {'OPEN_APP', 'FOCUS_APP', 'OPEN_APP_FOR_TEXT', 'FOCUS_APP_FOR_TEXT'}
             return {'mode':'workflow', 'bundle':bundle, 'operations':sorted(operations)}
         if {'PRESS_CONTROL', 'TYPE_TEXT'} <= required and state.active:
             return {'mode':'workflow', 'bundle':state.active.bundle_id,
@@ -503,7 +537,8 @@ class MacDesktop:
                 if frontmost is None or int(frontmost.processIdentifier()) != fresh.active.pid or not self.text.ax.AXIsProcessTrusted():
                     return False
                 if target.window is None:
-                    return (action.kind == 'PREPARE_SEARCH' and target.bundle_id == 'com.apple.finder' and target.kind == 'find'
+                    return (target.role == 'AXMenuItem' and (action.kind, target.bundle_id, target.kind) in {
+                                ('PREPARE_SEARCH', 'com.apple.finder', 'find'), ('PRESS_CONTROL', TEXTEDIT, 'control')}
                             and error in {0, kAXErrorNoValue} and window is None)
                 return error == 0 and window is not None and self.text.equal(window, target.window)
 

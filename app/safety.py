@@ -11,7 +11,9 @@ from .web_navigation import WEB_OPERATIONS, normalize_web_url
 from .interactions import WINDOW_COMMANDS
 
 
-SAFARI_UNPROMPTED_COMMANDS = {'new_tab', 'close_tab'}
+# User preference: these tab commands never prompt, even at low confidence.
+UNPROMPTED_TABS = {'new_tab': {'com.apple.Safari'},
+                   'close_tab': {'com.apple.Safari', 'com.google.Chrome', 'net.imput.helium'}}
 # Clicks on these words (in a label or a link's destination) still ask: they send, commit, grant, remove or sign in/out.
 COMMITTING_LABEL = re.compile(r"\b(?:send|submit|pay|order|checkout|check\s+out|confirm|sign\s*(?:out|in)|log\s*(?:out|in)|post|publish|"
                               r"unsubscribe|subscribe|transfer|eject|install|uninstall|restart|shut\s+down|quit|"
@@ -78,9 +80,8 @@ def disposition(action: ActionCandidate, confidence: float, *, auto_approve_basi
 
     if action.kind == "STOP":
         return "deny"
-    # User preference: Safari new tab and close tab never prompt, even at low confidence.
-    if (action.kind == 'KEYBOARD_ACTION' and action.parameters.get('bundle_identifier') == 'com.apple.Safari'
-            and action.parameters.get('command') in SAFARI_UNPROMPTED_COMMANDS):
+    if (action.kind == 'KEYBOARD_ACTION' and action.parameters.get('bundle_identifier')
+            in UNPROMPTED_TABS.get(action.parameters.get('command'), ())):
         return 'allow'
     if action.kind in {'KEYBOARD_ACTION', 'SCROLL'}:
         if action.parameters.get('bundle_identifier') in {'com.apple.Terminal', 'com.googlecode.iterm2'} and action.kind == 'KEYBOARD_ACTION' and action.parameters.get('command') not in WINDOW_COMMANDS:

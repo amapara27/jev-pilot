@@ -6,7 +6,8 @@ a temporary TextEdit document, a Safari window serving local pages, and a tempor
 
 Two phases, always in this order: sanity (everything that worked before v0.5), then new (the v0.5 changes).
 Not covered here because no disposable fixture exists: Notes (syncs to the user's account), TextEdit's open panel,
-Terminal input (a regression would type into a real shell) and closing tabs in the user's Chrome.
+and Terminal input (a regression would type into a real shell). Chrome and Helium run with temporary profiles, so the
+user's own tabs are never in scope.
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ from time import monotonic, perf_counter, sleep
 from types import SimpleNamespace
 from typing import Callable
 from urllib.parse import parse_qs, urlparse
+from urllib.request import Request, urlopen
 
 import ApplicationServices as AX
 import Quartz
@@ -35,7 +37,7 @@ import app.decision as decision_module
 
 from app.cli import _confirm_action, _run_voice, _save_report, parse_args
 from app.config import load_api_key
-from app.desktop import MacDesktop
+from app.desktop import DesktopError, MacDesktop
 from app.runtime import run_goal
 from app.safety import requires_confirmation
 from app.text_input import TextInputError
@@ -204,6 +206,63 @@ def ax_area(node) -> float:
     return size.width * size.height if ok else 0
 
 
+class Chromium:
+    """A Chrome or Helium process on its own profile; DevTools supplies an oracle independent of Accessibility."""
+
+    APPS = {"chrome": "Google Chrome", "helium": "Helium"}
+
+    def __init__(self, name: str, profile: Path, base: str):
+        self.profile, self.base = profile, base
+        subprocess.run(["open", "-na", self.APPS[name], "--args", f"--user-data-dir={profile}", "--remote-debugging-port=0",
+                        "--no-first-run", "--no-default-browser-check", "--disable-search-engine-choice-screen",
+                        "--use-mock-keychain", f"{base}/a"], check=True)
+        port = profile / "DevToolsActivePort"
+        if not wait_for(lambda: (port.exists() and bool(self.pages()), None), 30)[0]:
+            raise RuntimeError(f"{self.APPS[name]} did not start on its temporary profile; no command was sent.")
+        found = subprocess.run(["pgrep", "-f", f"MacOS/{self.APPS[name]} --user-data-dir={profile}"], capture_output=True, text=True)
+        self.pid = int(found.stdout.split()[0])
+
+    def devtools(self, path: str, method: str = "GET"):
+        port = (self.profile / "DevToolsActivePort").read_text().split()[0]
+        with urlopen(Request(f"http://127.0.0.1:{port}/json/{path}", method=method), timeout=5) as response:
+            return response.read().decode()
+
+    def pages(self) -> list[dict]:
+        return [page for page in json.loads(self.devtools("list")) if page["type"] == "page" and not page.get("parentId")]
+
+    def title(self) -> str:
+        return osa(f'tell application "System Events" to get name of front window of (first process whose unix id is {self.pid})')
+
+    def focus(self) -> None:
+        osa(f'tell application "System Events" to set frontmost of (first process whose unix id is {self.pid}) to true')
+        if not wait_for(lambda: (int(front_pid()) == self.pid, None))[0]:
+            raise RuntimeError("The disposable browser did not come to the front; no command was sent.")
+
+    def reset(self, tab: int, tabs: int) -> None:
+        """Rebuild tabs /a, /b, /c in order, then select one by its DevTools identity."""
+
+        old = self.pages()
+        made = [json.loads(self.devtools(f"new?{self.base}/{letter}", "PUT"))["id"] for letter in "abc"[:tabs]]
+        for page in old:
+            self.devtools(f"close/{page['id']}")
+        ready = lambda: (sorted(urlparse(page["url"]).path for page in self.pages()) == [f"/{letter}" for letter in "abc"[:tabs]], None)
+        if not wait_for(ready, 8)[0]:
+            raise RuntimeError("The disposable browser tabs did not reset; no command was sent.")
+        self.devtools(f"activate/{made[tab - 1]}")
+        self.focus()
+        if not wait_for(lambda: (f"/{'abc'[tab - 1]}" in self.title(), None))[0]:
+            raise RuntimeError("The disposable browser did not select its tab; no command was sent.")
+        sleep(0.5)
+
+    def close(self) -> None:
+        subprocess.run(["kill", str(self.pid)], capture_output=True)
+        wait_for(lambda: (subprocess.run(["kill", "-0", str(self.pid)], capture_output=True).returncode != 0, None), 8)
+
+
+def front_pid() -> int:
+    return int(osa('tell application "System Events" to unix id of first process whose frontmost is true'))
+
+
 class Fixtures:
     """Own every document/window/folder the commands may touch, and remove them afterwards."""
 
@@ -223,6 +282,15 @@ class Fixtures:
             (self.small / name).touch()
         self.web = Beacons()
         self.safari_ready = False
+        self.chromium: dict[str, Chromium] = {}
+
+    def browser(self, name: str, tab: int = 1, *, tabs: int = 3) -> "Chromium":
+        """Start (once) and reset a Chromium browser on a disposable profile."""
+
+        if name not in self.chromium:
+            self.chromium[name] = Chromium(name, self.directory / f"{name} profile", self.web.base)
+        self.chromium[name].reset(tab, tabs)
+        return self.chromium[name]
 
     # TextEdit
     def textedit(self, text: str, *, caret_end=True, select_all=False) -> None:
@@ -445,7 +513,30 @@ class Fixtures:
         bar = self.finder_bar()
         return None if bar is None else float(ax(bar, "AXValue"))
 
+    def documents(self) -> set[str]:
+        """Names of open TextEdit documents, so a new one can be told apart and only it is closed."""
+
+        return set(filter(None, osa('set AppleScript\'s text item delimiters to linefeed\n'
+                                    'tell application "TextEdit" to set found to name of every document\nreturn found as text').split("\n")))
+
+    def new_documents(self, before: set[str]) -> dict[str, str]:
+        return {name: osa(f'tell application "TextEdit" to get text of document {json.dumps(name, ensure_ascii=False)}',
+                          preserve_whitespace=True) for name in self.documents() - before}
+
+    def close_new_documents(self) -> None:
+        for name in self.documents() - self.known_documents:
+            osa(f'tell application "TextEdit" to close document {json.dumps(name, ensure_ascii=False)} saving no')
+
+    def new_document_fixture(self, *, finder=False) -> set[str]:
+        self.textedit(SAMPLE)
+        self.known_documents = self.documents()
+        if finder:
+            self.finder()
+        return self.known_documents
+
     def close(self) -> None:
+        for browser in self.chromium.values():
+            browser.close()
         for script in (f'tell application "TextEdit" to close (every document whose name is "{self.document.name}") saving no',
                        f'tell application "Safari" to close (every window whose URL of tab 1 starts with "{self.web.base}")'):
             try:
@@ -481,11 +572,12 @@ class Case:
     unverified: bool = False  # the click is sent, but nothing real changed, so it must not verify
     privacy: bool = False  # judged only on what the live request contained
     never_opens: bool = False  # the file may be selected, but opening it must be denied
+    chromium: bool = False  # setup returns the disposable browser; no other process may receive an effect
     cleanup: Callable[[Fixtures], object] | None = None
 
     @property
     def phase(self) -> str:
-        return "new" if self.scope == "v0.5" else "sanity"
+        return "new" if self.scope in {"v0.4", "v0.5"} else "sanity"
 
     @property
     def negative(self) -> bool:
@@ -502,6 +594,29 @@ class Case:
 SAMPLE = "Jev matrix sample text"
 # The environment or the model got in the way; neither proves nor disproves the product, so rerun the case.
 INCONCLUSIVE = {"focus_stolen", "harness_error", "transcription", "low_confidence", "not_exercised"}
+
+
+def chromium_cases(name: str) -> list[Case]:
+    """Tab commands in a disposable Chrome or Helium, proven by DevTools page counts and the window title."""
+
+    def selected(letter):
+        return lambda f, browser: (f"/{letter}" in browser.title() and len(browser.pages()) == 3,
+                                   {"title": browser.title(), "tabs": len(browser.pages())})
+
+    def count(expected):
+        return lambda f, browser: (len(browser.pages()) == expected, {"tabs": len(browser.pages())})
+
+    return [
+        Case(f"{name}_new_tab", "open a new tab", "v0.4", "new_tab", lambda f: f.browser(name), count(4), chromium=True),
+        Case(f"{name}_close_tab", "close this tab", "v0.4", "close_tab", lambda f: f.browser(name, 2),
+             lambda f, browser: (sorted(urlparse(page["url"]).path for page in browser.pages()) == ["/a", "/c"],
+                                 {"tabs": len(browser.pages())}), unprompted=True, chromium=True),
+        Case(f"{name}_next_tab", "go to the next tab", "v0.4", "next_tab", lambda f: f.browser(name), selected("b"), chromium=True),
+        Case(f"{name}_previous_tab", "go to the previous tab", "v0.4", "previous_tab", lambda f: f.browser(name, 2),
+             selected("a"), chromium=True),
+        Case(f"{name}_select_tab", "switch to the Matrix c tab", "v0.4", "select_tab", lambda f: f.browser(name),
+             selected("c"), chromium=True),
+    ]
 
 
 def cases() -> list[Case]:
@@ -712,6 +827,18 @@ def cases() -> list[Case]:
              lambda f, baseline: click_check(f, baseline, "stayed"), panel="deny"),
         Case("panel_approve", "click Matrix Next", "v0.5", None, click_baseline,  # S6
              lambda f, baseline: click_check(f, baseline, "logout"), panel="approve"),
+        # v0.4 fixes
+        Case("new_document", "create a new document in TextEdit", "v0.4", None, lambda f: f.new_document_fixture(finder=True),
+             lambda f, before: same(sorted(f.new_documents(before).values()), [""]),
+             unprompted=True, cleanup=lambda f: f.close_new_documents()),
+        # "in" misheard as "and" must still work.
+        Case("new_document_typed", "create a new document and text edit and type matrix typed", "v0.4", None,
+             lambda f: f.new_document_fixture(),
+             lambda f, before: same((sorted(f.new_documents(before).values()), f.text()), (["matrix typed"], SAMPLE)),
+             unprompted=True, cleanup=lambda f: f.close_new_documents()),
+        Case("youtube_first", "in YouTube, search for jev matrix check", "v0.4", None, lambda f: f.safari(),
+             lambda f, _: ("youtube.com/results" in (url := f.safari_tab()["url"]) and "jev+matrix+check" in url, url)),
+        *(case for name in Chromium.APPS for case in chromium_cases(name)),
     ]
 
 
@@ -724,6 +851,15 @@ class RecordingDesktop(MacDesktop):
     drift_applied = False
     drift_error = None
     dispatching = False
+    only_pid = None
+
+    def snapshot(self):
+        """Refuse any process except the disposable browser, so the user's own tabs are never read or closed."""
+
+        state = super().snapshot()
+        if self.only_pid is not None and state.active.pid != self.only_pid:
+            raise DesktopError("The disposable browser is no longer in front; no command was sent.")
+        return state
 
     def semantic_menu(self, goal, state):
         menu = super().semantic_menu(goal, state)
@@ -1010,7 +1146,7 @@ def grant(action, approvals: list) -> bool:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--only", help="Comma-separated case names, scopes (v0.1, v0.2, v0.3, v0.5, latency) or phases (sanity, new).")
+    parser.add_argument("--only", help="Comma-separated case names, scopes (v0.1, v0.2, v0.3, v0.4, v0.5, latency) or phases (sanity, new).")
     parser.add_argument("--repeat", type=int, default=1, help="Runs per case, to expose flaky commands.")
     voice_modes = parser.add_mutually_exclusive_group()
     voice_modes.add_argument("--voice", action="store_true", help="Use file transcription for comparison to earlier runs.")
@@ -1069,6 +1205,7 @@ def main(argv=None) -> int:
                     desktop.offered, approvals, prepared = set(), [], frontmost()
                     desktop.drift_at, desktop.drift_applied = case.drift_at, False
                     desktop.drift_error = None
+                    desktop.only_pid = baseline.pid if case.chromium else None
                     desktop.drift_hook = fixtures.move_fixture_caret if case.drift_at else None
 
                     panel = {}

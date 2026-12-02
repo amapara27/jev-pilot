@@ -16,14 +16,15 @@ OPERATIONS = {"type_text": {"TYPE_TEXT"}, "open_app": set(), "open_website": {"O
               "google_search": {"SEARCH_WEB"}, "finder_search": {"SEARCH"},
               "caret_drift_validation": {"TYPE_TEXT"}, "caret_drift_executor": {"TYPE_TEXT"},
               "named_link": {"PRESS_CONTROL"}, "named_button": {"PRESS_CONTROL"}, "ambiguous_click": {"PRESS_CONTROL"},
-              "switch_app": set(), "youtube_search": {"SEARCH_WEB"}, "cancel_mid_jev": {"TYPE_TEXT"},
+              "switch_app": set(), "youtube_search": {"SEARCH_WEB"}, "youtube_first": {"SEARCH_WEB"},
+             "new_document": {"PRESS_CONTROL"}, "new_document_typed": {"PRESS_CONTROL", "TYPE_TEXT"}, "cancel_mid_jev": {"TYPE_TEXT"},
               "click_labels_private": {"PRESS_CONTROL", "TYPE_TEXT"}, "runnable_file": {"SELECT_ITEM", "OPEN_ITEM"},
               **{name: {"PRESS_CONTROL"} for name in (
                   "rebuild_unverified", "link_redirect", "link_slow", "whole_word_click", "committing_label",
                   "disguised_logout", "panel_deny", "panel_approve")}}
 # v0.5 S2: no command asks by name any more (was cut and close_tab); low confidence still asks.
 MANDATORY_APPROVAL = set()
-# User preference (reconfirmed 2026-12-02): new/close tab never prompt in Safari, even at low confidence.
+# User preference (2026-12-02): new/close tab never prompt in Safari, nor close tab in Chrome or Helium, even at low confidence.
 SAFARI_UNPROMPTED = {"new_tab", "close_tab"}
 
 
@@ -64,8 +65,8 @@ class MatrixRoutingEndToEnd(unittest.TestCase):
             if case.name in OPERATIONS or case.blocked:
                 continue
             with self.subTest(case.name):
-                # Chrome shows the general rules; Safari tab commands are the only exemption.
-                action = interaction(case.expects, "com.google.Chrome")
+                # Edge shows the general rules; close tab in Chrome and Helium joined Safari's exemption.
+                action = interaction(case.expects, "com.microsoft.edgemac")
                 mandatory = case.expects in MANDATORY_APPROVAL
                 self.assertEqual(requires_confirmation(action), mandatory)
                 # Even full confidence cannot skip a mandatory approval.
@@ -74,6 +75,9 @@ class MatrixRoutingEndToEnd(unittest.TestCase):
                 safari = interaction(case.expects)
                 expected = "allow" if case.expects in SAFARI_UNPROMPTED else disposition(action, 0.5)
                 self.assertEqual(disposition(safari, 0.5), expected)
+                for browser in ("com.google.Chrome", "net.imput.helium"):
+                    self.assertEqual(disposition(interaction(case.expects, browser), 0.5),
+                                     "allow" if case.expects == "close_tab" else "confirm")
         for command in ("paste", "undo", "copy"):
             self.assertEqual(disposition(interaction(command, "com.apple.Terminal"), 1.0), "deny")
 

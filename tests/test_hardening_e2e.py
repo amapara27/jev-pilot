@@ -28,6 +28,7 @@ from app.runtime import run_goal
 from app.safety import blocked_goal, disposition
 from test_cli_e2e import FakeDesktop, FakeJev
 from test_speech_e2e import FakeSpeechModel, FakeStreamingSession
+from test_interactions_e2e import InteractionJev, input_setup
 from test_typing_e2e import Jev, Node
 from test_typing_e2e import setup as typing_setup
 from test_workflow_e2e import setup as workflow_setup
@@ -411,7 +412,11 @@ class HardeningContract(unittest.TestCase):
             (lambda: interaction("cut", "com.google.Chrome", 0.99), "allow"),
             (lambda: interaction("close_tab", "com.google.Chrome", 0.99), "allow"),
             (lambda: interaction("close_tab", "com.apple.Safari", 0.5), "allow"),  # user decision 2026-12-02: never asks
-            (lambda: interaction("close_tab", "com.google.Chrome", 0.5), "confirm"),
+            # user decision 2026-12-02: close tab never asks in Safari, Chrome or Helium; other browsers keep the rule
+            (lambda: interaction("close_tab", "com.google.Chrome", 0.5), "allow"),
+            (lambda: interaction("close_tab", "net.imput.helium", 0.5), "allow"),
+            (lambda: interaction("close_tab", "com.microsoft.edgemac", 0.5), "confirm"),
+            (lambda: interaction("new_tab", "com.google.Chrome", 0.5), "confirm"),
             (lambda: interaction("close_tab", "com.apple.Safari", 0.99), "allow"),
             (lambda: interaction("new_tab", "com.apple.Safari", 0.5), "allow"),
             (lambda: interaction("paste", "com.apple.Terminal", 0.99), "deny"),
@@ -619,6 +624,166 @@ class HardeningContract(unittest.TestCase):
         finally:
             web.server.shutdown()
             web.server.server_close()
+
+    # ---- v0.4 fixes ----
+    def test_F1_front_app_disagreement_refreshes_then_stops_before_jev(self):
+        for mode in ("agrees", "settles", "disagrees", "panel"):
+            with self.subTest(mode):
+                desktop, ax, _, _ = typing_setup()
+                reads = []
+
+                def keyboard_pid():
+                    reads.append(1)
+                    return {"agrees": 123, "settles": 999 if len(reads) < 3 else 123}.get(mode, 999)
+
+                desktop.keyboard_app_pid = keyboard_pid
+                other = SimpleNamespace(processIdentifier=lambda: 999, activationPolicy=lambda: 0 if mode == "disagrees" else 1,
+                                        bundleIdentifier=lambda: None)
+                desktop.workspace.runningApplications = lambda: [desktop.workspace, other]
+                client = Jev()
+                report = run_goal('type "hello"', desktop, client=client)
+                if mode == "disagrees":
+                    self.assertEqual((report["outcome"], report["effect_sent"], client.calls), ("failed", False, []))
+                    self.assertIn("which app is in front", report["reason"])
+                else:
+                    self.assertEqual(report["outcome"], "completed", report)
+
+    def test_F2_textedit_new_document_uses_the_file_menu_and_needs_a_new_window(self):
+        for mode in ("new_window", "nothing_happens", "existing_window", "open_panel", "no_window"):
+            for goal in ("create a new document", "create a new document and text edit and type hello"):
+                with self.subTest(mode=mode, goal=goal):
+                    desktop, ax = workflow_setup("com.apple.TextEdit")
+                    # As in the real app: File > New beside commands and recent file names that must never be offered.
+                    recent = Node(AXRole="AXMenuItem", AXTitle="Open Recent", AXEnabled=True, AXChildren=[
+                        Node(AXRole="AXMenu", AXChildren=[Node(AXRole="AXMenuItem", AXTitle="New", AXEnabled=True)])])
+                    ax.control.attrs["AXTitle"] = "New"
+                    ax.application.attrs["AXMenuBar"].attrs["AXChildren"] = [Node(AXRole="AXMenuBarItem", AXTitle="File", AXChildren=[
+                        Node(AXRole="AXMenu", AXChildren=[ax.control, recent])])]
+                    other = Node(**{**ax.window.attrs})
+                    ax.application.attrs["AXWindows"] = [ax.window, other]
+                    old_editor = ax.editor
+                    if mode == "open_panel":
+                        # The panel's own button and its long file list must not hide the command.
+                        button = Node(AXRole="AXButton", AXTitle="New Document", AXEnabled=True, AXParent=ax.window)
+                        ax.window.attrs["AXChildren"] = [button] + [Node(AXRole="AXGroup", AXParent=ax.window) for _ in range(300)]
+                        ax.AXUIElementCopyActionNames = lambda node, unused: (0, ["AXPress"] if node in (ax.control, button) else [])
+                    if mode == "no_window":
+                        ax.application.attrs.pop("AXFocusedWindow")
+                        ax.application.attrs.pop("AXFocusedUIElement")
+                        ax.application.attrs["AXWindows"] = []
+                        read = ax.AXUIElementCopyAttributeValue
+                        ax.AXUIElementCopyAttributeValue = lambda node, name, unused: (
+                            (-25212, None) if node is ax.application and name == "AXFocusedWindow" and name not in node.attrs
+                            else read(node, name, unused))
+
+                    def press(node, action):
+                        ax.effects.append(("press", node.attrs["AXTitle"]))
+                        if mode != "nothing_happens":
+                            window = other if mode == "existing_window" else Node(AXRole="AXWindow", AXEnabled=True)
+                            ax.editor = Node(**{**old_editor.attrs, "AXValue": "", "AXSelectedTextRange": (0, 0), "AXParent": window})
+                            ax.editor.writable = set(old_editor.writable)
+                            window.attrs["AXChildren"] = [ax.editor]
+                            ax.application.attrs.update(AXFocusedWindow=window, AXFocusedUIElement=ax.editor)
+                        return 0
+
+                    ax.AXUIElementPerformAction = press
+                    offered = []
+
+                    class Client(Jev):
+                        def system_one(self, state, questions, *, model=None):
+                            if not self.calls:
+                                offered.extend(questions["target_PRESS_CONTROL"].criteria)
+                                self.plan[0] = ("PRESS_CONTROL", offered[0], "none")
+                            return super().system_one(state, questions, model=model)
+
+                    from app.verification import verify_action
+                    with patch("app.runtime.verify_action", side_effect=lambda *a, **k: verify_action(*a, timeout_seconds=0.1, **k)):
+                        report = run_goal(goal, desktop, client=Client(plan=[None, ("TYPE_TEXT", "editor", "span_0")]))
+                    self.assertEqual(len(offered), 1, offered)
+                    self.assertEqual([name for kind, name in ax.effects if kind == "press"], ["New"])
+                    if mode in {"nothing_happens", "existing_window"}:
+                        self.assertEqual(report["outcome"], "unverified", report)
+                    else:
+                        self.assertEqual(report["outcome"], "completed", report)
+                        self.assertEqual(report["steps"][0]["verification"]["reason"], "new_window_observed")
+                        self.assertEqual(ax.editor.attrs["AXValue"], "hello" if "type" in goal else "")
+                    self.assertEqual(old_editor.attrs["AXValue"], "existing note")
+        # Other commands in TextEdit never see the menu item.
+        desktop, ax = workflow_setup("com.apple.TextEdit")
+        ax.control.attrs["AXTitle"] = "New"
+        ax.application.attrs["AXMenuBar"].attrs["AXChildren"] = [Node(AXRole="AXMenuBarItem", AXTitle="File", AXChildren=[ax.control])]
+        menu = desktop.semantic_menu('type "hello"', desktop.snapshot())
+        self.assertFalse([facts for facts in menu.targets.values() if facts.get("scope") == "control"])
+
+    def test_F3_tab_commands_work_in_safari_chrome_and_helium(self):
+        for bundle, supported in (("com.apple.Safari", True), ("com.google.Chrome", True), ("net.imput.helium", True),
+                                  ("com.apple.TextEdit", False)):
+            for command, goal in (("new_tab", "open a new tab"), ("close_tab", "close this tab"), ("next_tab", "next tab"),
+                                  ("previous_tab", "previous tab"), ("select_tab", "switch to the Matrix tab")):
+                with self.subTest(bundle=bundle, command=command):
+                    desktop, ax, _, _ = input_setup(bundle=bundle)
+                    close = Node(AXRole="AXButton", AXTitle="Close")
+                    tabs = [Node(AXRole="AXRadioButton", AXSubrole="AXTabButton", AXTitle=title, AXSelected=title == "Two", AXValue=title == "Two")
+                            for title in ("Matrix", "Two", "New Tab")]
+                    tabs[1].attrs["AXChildren"] = [close]
+                    group = Node(AXRole="AXTabGroup", AXChildren=list(tabs), AXParent=ax.window)
+                    ax.window.attrs["AXChildren"].append(group)
+                    item = lambda title: Node(AXRole="AXMenuItem", AXTitle=title, AXEnabled=True)
+                    new, shut, following, earlier = item("New Tab"), item("Close Tab"), item("Select Next Tab"), item("Select Previous Tab")
+                    safari, helium = bundle == "com.apple.Safari", bundle == "net.imput.helium"
+                    bar = lambda title, *items: Node(AXRole="AXMenuBarItem", AXTitle=title, AXChildren=[Node(AXRole="AXMenu", AXChildren=list(items))])
+                    # Helium has no Close Tab item; Chrome and Helium list page titles (one is "New Tab") in the tab menu.
+                    ax.application.attrs["AXMenuBar"] = Node(AXRole="AXMenuBar", AXChildren=[
+                        bar("File", *([new] if helium else [new, shut])),
+                        bar("Window" if safari else "Tabs" if helium else "Tab", following, earlier, item("New Tab"), item("Close Tab"))])
+                    ax.AXUIElementCopyActionNames = lambda node, unused: (
+                        0, ["AXPress"] if node in (new, shut, following, earlier, close, *tabs) else [])
+                    presses = []
+
+                    def press(node, action):
+                        presses.append(node)
+                        live = group.attrs["AXChildren"]
+                        index = next(i for i, tab in enumerate(live) if tab.attrs["AXSelected"])
+                        if node is new:
+                            live.append(Node(AXRole="AXRadioButton", AXSubrole="AXTabButton", AXTitle="Fresh", AXSelected=False))
+                            index = len(live) - 1
+                        elif node in (shut, close):
+                            live.pop(index)
+                            index = 0
+                        else:
+                            index = {following: index + 1, earlier: index - 1}.get(node, live.index(node) if node in live else index)
+                        for i, tab in enumerate(live):
+                            tab.attrs["AXSelected"] = tab.attrs["AXValue"] = i == index
+                        return 0
+
+                    ax.AXUIElementPerformAction = press
+                    asked = []
+                    report = run_goal(goal, desktop, approve=lambda action: asked.append(action) or True,
+                                      client=InteractionJev(plan=[("KEYBOARD_ACTION", f"action:{command}", "none")]))
+                    self.assertEqual(report["outcome"] == "completed", supported, report)
+                    if supported:
+                        expected = {"new_tab": new, "close_tab": close if helium else shut, "next_tab": following,
+                                    "previous_tab": earlier, "select_tab": tabs[0]}[command]
+                        self.assertEqual(presses, [expected])
+                        self.assertEqual(asked, [])
+                    else:
+                        self.assertEqual(presses, [])
+
+    def test_F4_site_first_search_is_a_web_search(self):
+        from app.semantics import extract_payloads, required_workflow_operations
+        for goal, query in (("In YouTube, search for soccer highlights.", "soccer highlights."), ("on Google search for tabs", "tabs"),
+                            ("in youtube search cats", "cats")):
+            self.assertEqual(required_workflow_operations(goal), {"SEARCH_WEB"}, goal)
+            self.assertIn(query, [item.get("text") for item in extract_payloads(goal).values()])
+        # A typed or quoted phrase, and Finder, keep their meaning.
+        self.assertEqual(required_workflow_operations('type "in YouTube, search for cats"'), {"TYPE_TEXT"})
+        self.assertEqual(required_workflow_operations("search Finder for cats"), {"SEARCH"})
+
+    def test_F5_no_match_names_the_app_in_front(self):
+        desktop, *_ = typing_setup()
+        report = run_goal("do something unavailable", desktop, client=Jev(plan=[("UNSUPPORTED", "none", "none")]))
+        self.assertEqual((report["outcome"], report["effect_sent"]), ("unsupported", False))
+        self.assertIn("TextEdit (the app in front)", report["reason"])
 
 
 if __name__ == "__main__":

@@ -86,9 +86,9 @@ Approval is only asked for higher-risk actions, even with `--yes`:
 
 - a control whose label or link destination sends, commits, grants, removes or signs in or out, such as Send, Submit, Pay, Checkout, Allow, Accept, Add to cart, Uninstall, Don't Save, Share, Sign in or Sign out;
 - a control you didn't name, and any web-page control you didn't name;
-- any action Jev is unsure about (low confidence), except opening or closing a Safari tab.
+- any action Jev is unsure about (low confidence), except opening a Safari tab or closing a tab in Safari, Chrome or Helium.
 
-Cutting text, pressing Enter and closing tabs no longer ask by themselves, and opening or closing a Safari tab never asks. A named click such as “click the ESPN video” is pressed without asking unless it matches the list above. A link's destination is checked on your Mac, so a harmless-looking “Next” link that goes to a logout page still asks. Safety blocks and result checks stay active: password, payment, purchase and deletion requests, Terminal input, and opening apps, scripts, installers or aliases to them are refused.
+Cutting text, pressing Enter and closing tabs no longer ask by themselves, and opening a Safari tab, or closing a tab in Safari, Chrome or Helium, never asks. A named click such as “click the ESPN video” is pressed without asking unless it matches the list above. A link's destination is checked on your Mac, so a harmless-looking “Next” link that goes to a logout page still asks. Safety blocks and result checks stay active: password, payment, purchase and deletion requests, Terminal input, and opening apps, scripts, installers or aliases to them are refused.
 
 Then:
 
@@ -169,7 +169,7 @@ For comparison, paid plans for HeyClicky, a subscription desktop assistant, cost
 
 ## Limits and privacy
 
-Menus must expose supported English labels. Browser tab, history, and zoom controls are tested in Safari; other browsers vary, opening tabs in Helium and other browser-specific controls remain future work. Quitting apps, creating Terminal windows, submitting Terminal commands, and choosing a Music playlist are not supported. Secure, read-only, or unreadable text fields cannot be edited.
+Menus must expose supported English labels. Tab commands (new, close, next, previous and named) are tested in Safari, Chrome and Helium. History, reload and zoom controls are tested in Safari; other browsers vary. Quitting apps, creating Terminal windows, submitting Terminal commands, and choosing a Music playlist are not supported. Secure, read-only, or unreadable text fields cannot be edited.
 
 An `unsupported` result means no suitable action was available. An `unverified` result means an action may have happened, but Jev Pilot could not confirm it. Check the app before repeating a command, especially note creation or typing.
 

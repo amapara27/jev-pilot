@@ -11,13 +11,17 @@ from Foundation import NSURL
 
 WEB_OPERATIONS = {"OPEN_WEBSITE", "SEARCH_WEB"}
 BROWSER_BUNDLES = {"com.apple.Safari", "com.google.Chrome", "org.mozilla.firefox", "com.microsoft.edgemac",
-                   "com.brave.Browser", "company.thebrowser.Browser", "com.vivaldi.Vivaldi", "com.operasoftware.Opera"}
+                   "com.brave.Browser", "company.thebrowser.Browser", "com.vivaldi.Vivaldi", "com.operasoftware.Opera", "net.imput.helium"}
 WEBSITES = {"youtube": "https://www.youtube.com/", "google": "https://www.google.com/",
             "github": "https://github.com/", "wikipedia": "https://www.wikipedia.org/",
             "reddit": "https://www.reddit.com/", "stripe": "https://stripe.com/",
             "gmail": "https://mail.google.com/"}
 SEARCH_SITES = {"google": ("https://www.google.com/search", "q"),
                 "youtube": ("https://www.youtube.com/results", "search_query")}
+
+
+# "In YouTube, search for X": the site comes first, so "search" alone must not mean Finder.
+SITE_FIRST_SEARCH = r"\b(?:in|on)\s+(?:google|youtube)\s*,?\s*search(?:\s+for)?\s+"
 
 
 def suffix_search_span(goal: str) -> tuple[int, int, int] | None:

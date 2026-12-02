@@ -26,7 +26,8 @@ INTENDED_CHANGES: dict[str, str] = {
         "R8: the fake new document now opens in a new window like TextEdit; an unfocused in-place rebuild no longer verifies; "
         "P1: an unnamed 'Perform Unknown Task' control is no longer offered for 'press New Document' (was: offered, then rejected)",
     "test_matrix_routing_e2e.MatrixRoutingEndToEnd.test_risky_commands_ask_except_safari_tabs_and_terminal_input_is_denied":
-        "S2: cut and close_tab no longer ask by name; Safari close_tab asks at low confidence; new matrix cases registered",
+        "S2: cut and close_tab no longer ask by name; new matrix cases registered; "
+        "v0.4: close tab never asks in Chrome and Helium either, so Edge now shows the general rule",
     "test_matrix_routing_e2e.MatrixRoutingEndToEnd.test_requested_clicks_skip_prompts_except_committing_labels":
         "S3/S4: added committing-word and link-destination rows (assertions only added)",
     "test_interactions_e2e.InputActionsEndToEnd.test_yes_keeps_risky_interaction_prompts_in_text_and_voice":
