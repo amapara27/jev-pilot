@@ -22,7 +22,7 @@ OPERATIONS = {"type_text": {"TYPE_TEXT"}, "open_app": set(), "open_website": {"O
               **{name: {"PRESS_CONTROL"} for name in (
                   "rebuild_unverified", "link_redirect", "link_slow", "whole_word_click", "committing_label",
                   "disguised_logout", "panel_deny", "panel_approve")}}
-# v0.5 S2: no command asks by name any more (was cut and close_tab); low confidence still asks.
+# v0.4 S2: no command asks by name any more (was cut and close_tab); low confidence still asks.
 MANDATORY_APPROVAL = set()
 # User preference (2026-12-02): new/close tab never prompt in Safari, nor close tab in Chrome or Helium, even at low confidence.
 SAFARI_UNPROMPTED = {"new_tab", "close_tab"}
@@ -98,12 +98,12 @@ class MatrixRoutingEndToEnd(unittest.TestCase):
             ('type "click" here', "ESPN video", "confirm"),  # quoted words aren't a click request
             ("open the ESPN video", "ESPN video", "confirm"),  # no click request: unfamiliar control asks
             ("press New Document", "Perform Unknown Task", "confirm"),  # pressed control isn't the one named
-            ("click Allow", "Allow", "confirm"),  # v0.5 S3: permission grants commit
+            ("click Allow", "Allow", "confirm"),  # v0.4 S3: permission grants commit
             ("click Add to cart", "Add to cart", "confirm"),
         ]:
             with self.subTest(goal=goal):
                 self.assertEqual(disposition(press(goal, label), 0.5), expected)
-        # v0.5 S4: a link's local destination is checked like its label, and never reaches Jev.
+        # v0.4 S4: a link's local destination is checked like its label, and never reaches Jev.
         for url, expected in [("https://example.com/page/2", "allow"), ("https://example.com/logout", "confirm"),
                               ("https://example.com/account/delete", "deny")]:
             with self.subTest(url=url):

@@ -1,6 +1,6 @@
-"""Strict v0.5 release gate: deps, compile, offline suite vs. the v0.3 baseline, hardening contract, optional native matrix.
+"""Strict v0.4 release gate: deps, compile, offline suite vs. the v0.3 baseline, hardening contract, optional native matrix.
 
-`python -m scripts.v05_gate --record-baseline` once on unchanged code, then `python -m scripts.v05_gate` after each section.
+`python -m scripts.v04_gate --record-baseline` once on unchanged code, then `python -m scripts.v04_gate` after each section.
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ from importlib.metadata import version
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-BASELINE, REPORT = ROOT / ".build/v05-baseline.json", ROOT / ".build/v05-gate.json"
+BASELINE, REPORT = ROOT / ".build/v04-baseline.json", ROOT / ".build/v04-gate.json"
 HARDENING = "test_hardening_e2e"
 # Existing tests whose assertions a plan item deliberately changed; they must still pass. Reported, never excused.
 INTENDED_CHANGES: dict[str, str] = {
@@ -104,9 +104,9 @@ def main(argv=None) -> int:
     report["intended_changes"] = INTENDED_CHANGES
     report["contract"] = contract
 
-    native = [sys.executable, "-m", "scripts.native_matrix", "--report", ".build/native-v05.json"]
+    native = [sys.executable, "-m", "scripts.native_matrix", "--report", ".build/native-v04-gate.json"]
     if args.native:
-        ok = step("native matrix", [] if subprocess.run(native, cwd=ROOT).returncode == 0 else ["see .build/native-v05.json"]) and ok
+        ok = step("native matrix", [] if subprocess.run(native, cwd=ROOT).returncode == 0 else ["see .build/native-v04-gate.json"]) and ok
     else:
         print("[SKIP] native matrix; run in an AX-trusted Terminal:\n    " + " ".join(native[1:]).replace(sys.executable, "python"))
     report["passed"] = ok

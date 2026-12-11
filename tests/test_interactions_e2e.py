@@ -288,7 +288,7 @@ class InputActionsEndToEnd(unittest.TestCase):
         Path('.build/yes-workflow-approvals-e2e.json').write_text(json.dumps(records, indent=2))
 
     def test_yes_keeps_risky_interaction_prompts_in_text_and_voice(self):
-        """v0.5 S2: cut, tab closure outside Safari and generic Enter no longer prompt, with or without --yes."""
+        """v0.4 S2: cut, tab closure outside Safari and generic Enter no longer prompt, with or without --yes."""
 
         records = {}
         for voice in (False, True):
@@ -346,7 +346,7 @@ class InputActionsEndToEnd(unittest.TestCase):
             asked = []
             result = run_goal('select all and copy and cut', desktop, client=client,
                               approve=lambda action: asked.append(action) or approval)
-            # v0.5 S2: cut no longer needs approval, so the answer is never consulted at high confidence.
+            # v0.4 S2: cut no longer needs approval, so the answer is never consulted at high confidence.
             self.assertEqual(result['outcome'], 'completed', result)
             self.assertEqual(asked, [])
             self.assertEqual(clipboard.count, 2)

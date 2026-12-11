@@ -26,6 +26,7 @@ MAX_STEPS = 4
 DRAFT_MAX_AGE = 3
 # One worker: Jev calls never overlap, and the caller's thread stays free to pump the panel and notice Stop.
 _JEV_WORKER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="jev")
+_session_key: str | None = None
 
 
 @dataclass(frozen=True)
@@ -75,8 +76,15 @@ def _decision_inputs(before, menu, required, remaining, ordered, inserted_field=
 def _select(goal, state, menu, model, client):
     """Resolve a decision with the same configuration in both call paths."""
 
-    return select_action(goal, state, menu, api_key=load_api_key() if client is None else None,
-                         model=model, client=client)
+    global _session_key
+    if client is not None:
+        return select_action(goal, state, menu, model=model, client=client)
+    key = _session_key = _session_key or load_api_key()
+    try:
+        return select_action(goal, state, menu, api_key=key, model=model)
+    except (JevCallError, ConfigurationError):
+        _session_key = None  # a rejected or malformed key may have been fixed; rereading is cheap after a failure
+        raise
 
 
 def prepare_draft(goal, desktop, submit, *, model, client):
@@ -111,6 +119,7 @@ def run_goal(
     draft: DraftDecision | None = None,
     speech_ended_at: float | None = None,
     idle: Callable[[], object] | None = None,
+    idle_end: Callable[[], object] | None = None,
 ) -> dict[str, object]:
     """Let Jev select each prerequisite; never repeat a sent or uncertain insertion."""
 
@@ -146,6 +155,18 @@ def run_goal(
             return True
         return False
 
+    def pump_until(future: Future) -> None:
+        """Keep the caller's panel alive until Jev answers or the user stops."""
+
+        try:
+            while not future.done() and not cancellation_requested():
+                if idle is not None:
+                    idle()
+                wait((future,), timeout=0.05)
+        finally:
+            if idle_end is not None:
+                idle_end()
+
     try:
         if not goal.strip():
             raise DesktopError("Enter a nonempty text goal.")
@@ -173,11 +194,9 @@ def run_goal(
                     status = 'miss_text'
                 elif intended_bundle is not None or stream_app is not None or allowed_operations is not None:
                     status = 'none'
-                while not draft.future.done() and not cancellation_requested():
+                if status == 'hit' or client is not None:
                     # A client supplied by the caller may not support overlapping requests.
-                    wait((draft.future,), timeout=0.05)
-                    if idle is not None:
-                        idle()
+                    pump_until(draft.future)
                 if cancellation_requested():
                     return report
                 if status == 'hit':
@@ -265,12 +284,9 @@ def run_goal(
                                             "outcome": item.get("outcome")}
                                            for item in report["steps"][-8:]]
                 pending = _JEV_WORKER.submit(_select, goal, state, menu, model, client)
-                while not pending.done():
-                    if cancellation_requested():
-                        return report  # the late answer is discarded; the worker finishes it unseen
-                    if idle is not None:
-                        idle()
-                    wait((pending,), timeout=0.05)
+                pump_until(pending)
+                if not pending.done():
+                    return report  # the late answer is discarded; the worker finishes it unseen
                 decision = pending.result()
             action = decision.selected_candidate
             report["decision"] = decision.to_dict()

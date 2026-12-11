@@ -86,8 +86,12 @@ class MacDesktop:
             for app in state.running + ((state.active,) if state.active else ()):
                 if app.bundle_id not in catalog:
                     catalog[app.bundle_id] = (app.name, app.bundle_id, (app.name.casefold(),))
-        return tuple(item for item in catalog.values()
-                     if self.workspace.URLForApplicationWithBundleIdentifier_(item[1]) is not None)
+        # ponytail: an app uninstalled mid-session stays listed until chosen, when validate_action rechecks it.
+        # Misses are never remembered, so a new install shows up.
+        installed = self.__dict__.setdefault("_installed", set())
+        installed.update(bundle for bundle in catalog if bundle not in installed
+                         and self.workspace.URLForApplicationWithBundleIdentifier_(bundle) is not None)
+        return tuple(item for bundle, item in catalog.items() if bundle in installed)
 
     def application_aliases(self) -> dict[str, str]:
         """Expose only unique installed aliases to early speech-prefix recognition."""
@@ -465,6 +469,8 @@ class MacDesktop:
 
         if before.active != fresh.active or fresh.active is None:
             raise DesktopError("The foreground app changed while deciding or approving.")
+        # The menu rebuilt after this check must look this app up again, so a removed target is never dispatched.
+        getattr(self, "_installed", set()).discard(action.parameters.get("bundle_identifier"))
         if action.kind in {'KEYBOARD_ACTION', 'SCROLL'}:
             window_command = action.parameters.get('command') in WINDOW_COMMANDS
             if not window_command and before.browser_url != fresh.browser_url:

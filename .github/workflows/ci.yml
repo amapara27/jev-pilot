@@ -13,7 +13,15 @@ permissions:
 
 jobs:
   test:
-    runs-on: macos-15
+    # Apple Silicon only: last year's and this year's macOS, plus the newest Python the package allows.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: macos-15, python: "3.12"}
+          - {os: macos-26, python: "3.12"}
+          - {os: macos-26, python: "3.13"}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -22,11 +30,11 @@ jobs:
       - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
         with:
           version: "0.13.1"
-          python-version: "3.12"
+          python-version: ${{ matrix.python }}
           enable-cache: false
       - name: Install jvpilot and test tools
         run: |
-          uv venv --python 3.12
+          uv venv --python ${{ matrix.python }}
           uv pip install -e . pip 'setuptools>=77' packaging pyyaml
       # Offline E2E with fake apps/provider; real-app behavior is the local native matrix (runners lack Accessibility).
       - name: Run offline tests
@@ -35,3 +43,19 @@ jobs:
         run: .venv/bin/python -m compileall -q app scripts tests
       - name: Build package
         run: uv build --no-sources
+      # Install the built wheel the way users do, outside the checkout, so a missing file or broken entry point fails here.
+      - name: Check installed command
+        working-directory: ${{ runner.temp }}
+        env:
+          UV_TOOL_DIR: ${{ runner.temp }}/uv-tools
+          UV_TOOL_BIN_DIR: ${{ runner.temp }}/uv-bin
+        run: |
+          uv tool install --python ${{ matrix.python }} "$GITHUB_WORKSPACE"/dist/jvpilot-*.whl
+          "$UV_TOOL_BIN_DIR/jvpilot" --help > /dev/null
+          # Runners have no key or permissions, so --check reports unfinished steps (exit 1); require all five lines.
+          output="$("$UV_TOOL_BIN_DIR/jvpilot" setup --check)" && code=0 || code=$?
+          printf '%s\n' "$output"
+          test "$code" -eq 1
+          for step in "TypeSafe key" "Accessibility" "Microphone" "Input Monitoring" "Speech model"; do
+            grep -q "] $step:" <<< "$output" || { echo "setup --check is missing: $step" >&2; exit 1; }
+          done

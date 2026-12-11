@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import atexit
 import math
 from collections.abc import Mapping
+from threading import Lock
 from time import perf_counter_ns
 from typing import Any, Protocol, cast
 
 from typesafe_sdk import Choice, RetryPolicy, TypeSafeClient, TypeSafeError
 
+from .config import api_key_locations
 from .models import JevDecision, JSONValue
 from .semantics import SemanticError, SemanticMenu, OPERATIONS, PREPARATION_OPERATIONS
 from .web_navigation import WEB_OPERATIONS
@@ -17,6 +20,10 @@ from .web_navigation import WEB_OPERATIONS
 PROBABILITY_SUM_TOLERANCE = 0.01
 WINNER_TOLERANCE = 0.000_001
 MAX_CHOICE_OPTIONS = 255
+_live: tuple[str, TypeSafeClient] | None = None
+# One request at a time may use the shared client: truststore 0.10.4 leaves a shared SSL context
+# without certificate checks after two handshakes overlap (its restore order is last-out-wins).
+_live_lock = Lock()
 
 
 class JevCallError(RuntimeError):
@@ -41,7 +48,7 @@ def build_jev_state(transcription: str, desktop_state: Mapping[str, JSONValue]) 
     return {"transcription": transcription, "desktop_state": dict(desktop_state)}
 
 
-def build_questions(menu: SemanticMenu) -> dict[str, Choice]:
+def build_questions(menu: SemanticMenu, operations: Mapping[str, dict]) -> dict[str, Choice]:
     """Ask speculative per-operation targets; only the selected head can authorize input."""
 
     guidance = (
@@ -87,7 +94,6 @@ def build_questions(menu: SemanticMenu) -> dict[str, Choice]:
         "Choose UNSUPPORTED for an unlisted operation, STOP when no safe step advances it. "
         "App activation can be a prerequisite; it alone does not complete a multi-step goal. "
     )
-    operations = menu.operation_criteria()
     questions = {
         "operation": Choice(instructions=guidance + "Select the next operation from those executable now.",
                             criteria={key: None for key, criterion in operations.items() if criterion["available_targets"]}),
@@ -152,7 +158,46 @@ def _provider_error(error: TypeSafeError) -> JevCallError:
     detail = body.get("detail") if isinstance(body, Mapping) else None
     if isinstance(detail, Mapping) and detail.get("error_type") == "max_tokens_exceeded":
         details.append("request exceeds Jev's context token limit")
-    return JevCallError("TypeSafe request failed (" + ", ".join(details) + ").")
+    message = "TypeSafe request failed (" + ", ".join(details) + ")."
+    if status in {401, 403}:
+        location = next(iter(api_key_locations()), None)
+        message += f" TypeSafe rejected the key{f' from {location}' if location else ''}. Run `jvpilot setup` to fix it."
+    return JevCallError(message)
+
+
+def _new_client(key: str) -> TypeSafeClient:
+    # A voice command is stale after ~10 s; one retry and a 5 s request cap bound the wait.
+    return TypeSafeClient(api_key=key, retry=RetryPolicy(max_retries=1, timeout=10), timeout=5)
+
+
+@atexit.register
+def close_live_client() -> None:
+    """Drop the shared client and its connection; the next live request builds another."""
+
+    global _live
+    client, _live = _live, None
+    if client is not None:
+        client[1].close()
+
+
+def _live_call(key: str, state: Any, questions: Mapping[str, Any], model: str) -> Any:
+    """Reuse one client per key so later requests skip TLS setup; an overlapping request gets its own."""
+
+    global _live
+    if not _live_lock.acquire(blocking=False):
+        with _new_client(key) as client:
+            return cast(SystemOneClient, client).system_one(state, questions, model=model)
+    try:
+        if _live is None or _live[0] != key:
+            close_live_client()
+            _live = key, _new_client(key)
+        return cast(SystemOneClient, _live[1]).system_one(state, questions, model=model)
+    except TypeSafeError as error:
+        if getattr(error, "status", None) in {401, 403}:
+            close_live_client()
+        raise
+    finally:
+        _live_lock.release()
 
 
 def select_action(
@@ -171,7 +216,8 @@ def select_action(
         raise JevCallError("Payload spans were extracted from a different goal.")
     # Every question receives the same local facts, so even independent answers can
     # consider the full compatibility menu without relying on another answer.
-    questions = build_questions(menu)
+    criteria = menu.operation_criteria()
+    questions = build_questions(menu, criteria)
     state['command_context'] = menu.intent
     completed = set(desktop_state.get("verified_steps", ()))
     remaining = set(desktop_state.get("remaining_operations", ()))
@@ -206,7 +252,7 @@ def select_action(
                for key, facts in menu.targets.items() if key in compatible}
     # Closed target Choices already encode compatibility; repeating their lists bloats state.
     operations = {operation: {key: value for key, value in facts.items() if key != 'available_targets'}
-                  for operation, facts in menu.operation_criteria().items()}
+                  for operation, facts in criteria.items()}
     eligible_payloads = {key for operation in questions['operation'].criteria for key in operations[operation]['available_payloads']}
     questions['payload'].criteria = {key: facts for key, facts in menu.payloads.items() if key in eligible_payloads}
     for name, question in questions.items():
@@ -222,9 +268,7 @@ def select_action(
             key = (api_key or "").strip()
             if not key:
                 raise JevCallError("A TypeSafe API key is required.")
-            # A voice command is stale after ~10 s; one retry and a 5 s request cap bound the wait.
-            with TypeSafeClient(api_key=key, retry=RetryPolicy(max_retries=1, timeout=10), timeout=5) as owned_client:
-                response = cast(SystemOneClient, owned_client).system_one(state, questions, model=model)
+            response = _live_call(key, state, questions, model)
     except TypeSafeError as error:
         raise _provider_error(error) from error
     latency = (perf_counter_ns() - started) // 1_000_000

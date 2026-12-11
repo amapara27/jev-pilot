@@ -20,7 +20,7 @@ import ApplicationServices as AX
 from AppKit import NSApplicationActivateIgnoringOtherApps
 from Foundation import NSDate, NSRunLoop
 from .models import ActionCandidate
-from .config import user_data_directory
+from .config import ConfigurationError, api_key_locations, user_data_directory
 
 from .desktop import MacDesktop
 from .runtime import prepare_draft, run_goal
@@ -28,11 +28,15 @@ from .safety import requires_confirmation
 from .voice_status import VoiceStatus
 
 
+SETUP_GOALS = (["setup"], ["/setup"])
+
+
 def _parser() -> argparse.ArgumentParser:
     """Keep semantic inspection and app execution on the same command path."""
 
     parser = argparse.ArgumentParser(description="Ask Jev for a grounded operation, target, and exact payload.")
-    parser.add_argument("goal", nargs="*", help="Text goal, such as 'switch to Finder'.")
+    parser.add_argument("goal", nargs="*", help="Text goal, such as 'switch to Finder', or just 'setup' to get this Mac ready.")
+    parser.add_argument("--check", action="store_true", help="With setup, show what's ready without changing anything.")
     parser.add_argument("--model", default="jev-latest")
     parser.add_argument("--dry-run", action="store_true", help="Choose without executing.")
     parser.add_argument("--yes", action="store_true", help="Skip routine confidence prompts; keep risky interactions and unfamiliar controls interactive.")
@@ -59,6 +63,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     parser = _parser()
     args = parser.parse_args(argv)
+    if args.check and args.goal not in SETUP_GOALS:
+        parser.error("--check only works as `jvpilot setup --check`")
     if args.always_on and (args.push_to_talk or not args.listen):
         parser.error("--always-on requires --listen and cannot be combined with --push-to-talk")
     if args.stream_prefixes and not (args.listen and args.always_on) or args.stream_prefixes and args.transcribe_only:
@@ -182,6 +188,7 @@ def _voice_session(
     draft_lock = Lock()
     draft_slot = None
     draft = None
+    draft_future = None
     draft_turn = None
     attempt_turn = None
     attempts = draft_calls = draft_hits = 0
@@ -216,8 +223,8 @@ def _voice_session(
     def start_draft():
         """Observe only while idle, with at most one outstanding provider request."""
 
-        nonlocal draft_slot, draft, draft_turn, attempt_turn, attempts, draft_calls
-        if draft_pool is None or capture_done.is_set() or not committed.empty() or (draft and not draft.future.done()):
+        nonlocal draft_slot, draft, draft_future, draft_turn, attempt_turn, attempts, draft_calls
+        if draft_pool is None or capture_done.is_set() or not committed.empty() or (draft_future and not draft_future.done()):
             return
         with draft_lock:
             item, draft_slot = draft_slot, None
@@ -235,7 +242,7 @@ def _voice_session(
             # The final path reports any error that persists after a fresh observation.
             return
         if candidate is not None:
-            draft, draft_turn = candidate, item_turn
+            draft, draft_future, draft_turn = candidate, candidate.future, item_turn
             draft_calls += 1
 
     def commit(text, prefix=False, intended_bundle=None):
@@ -341,7 +348,8 @@ def _voice_session(
         goal, prefix, intended_bundle, goal_turn, speech_ended_at = item
         current_draft, draft = draft, None
         if current_draft is not None and draft_turn != goal_turn:
-            while not current_draft.future.done() and not stopping.is_set():
+            # Only a client supplied by the caller needs the old draft's request to finish first.
+            while client is not None and not current_draft.future.done() and not stopping.is_set():
                 wait((current_draft.future,), timeout=0.05)
             current_draft = None
         if stopping.is_set():
@@ -349,6 +357,11 @@ def _voice_session(
             return
         status.update('working', goal)
         status.pump()
+
+        def idle():
+            status.thinking(True)
+            status.pump()
+
         try:
             result = run_goal(
                 goal,
@@ -364,7 +377,8 @@ def _voice_session(
                 auto_approve_basic=args.auto_approve_basic,
                 draft=current_draft,
                 speech_ended_at=speech_ended_at,
-                idle=status.pump,
+                idle=idle,
+                idle_end=lambda: status.thinking(False),
             )
         except Exception as caught:
             # One broken goal must not end the session; report it like any failed run.
@@ -492,6 +506,18 @@ def main(
         trusted = bool(AX.AXIsProcessTrustedWithOptions({AX.kAXTrustedCheckOptionPrompt: True}))
         print(json.dumps({"python_executable": sys.executable, "accessibility_trusted": trusted}, indent=2), file=output)
         return 0 if trusted else 1
+    if client is None and not args.goal and not args.transcribe_only:
+        # Ask for the key before the speech model loads, not after the first command fails.
+        try:
+            missing = not api_key_locations()
+        except ConfigurationError as error:
+            print(error, file=output)
+            return 1
+        if missing:
+            from .setup import offer_setup
+            status = offer_setup(output)
+            if status or not args.listen:
+                return status
     if args.listen or args.transcribe_only:
         if args.goal:
             _parser().error("do not combine a positional text goal with microphone mode")
@@ -499,6 +525,9 @@ def main(
             args, desktop=desktop, client=client, output=output,
             speech_model=speech_model, audio_source_factory=audio_source_factory,
         )
+    if args.goal in SETUP_GOALS:
+        from .setup import run_setup
+        return run_setup(output, check=args.check or args.dry_run)
     if not args.goal:
         _parser().error("a text goal is required unless --request-accessibility is used")
     goal = " ".join(args.goal)

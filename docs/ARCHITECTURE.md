@@ -49,7 +49,7 @@ voice: microphone callback → bounded ordered PCM queue → Nemotron streaming 
 
 ## Packaging and installed paths
 
-`pyproject.toml` defines distribution `jvpilot` version `0.2.0` with Python >=3.12,
+`pyproject.toml` defines distribution `jvpilot` version `0.4.0` with Python >=3.12,
 the setuptools build backend and console entry point `app.cli:main`. Only the `app`
 package enters the wheel; dependencies come from `requirements.txt` through
 setuptools dynamic metadata. Conda development and `python -m app` remain supported.
@@ -132,7 +132,7 @@ unverified even if the event was sent.
 
 --auto-approve-basic changes only confidence prompts for app activation, HTTP
 navigation and supported searches. It cannot bypass blocks, fresh identity checks
-or verification. Cut, non-Safari close-tab and generic editor Enter always confirm, including with --yes; Safari new/close tab never prompt, and a PRESS_CONTROL whose label shares a word with the user's click/press/tap/choose phrase (`requested_click`) is allowed unless its label matches `COMMITTING_LABEL` (send, submit, pay, sign out, …); paste uses the normal confidence threshold. Terminal Y/N approval restores the exact original NSRunningApplication process with a bounded foreground wait, then runtime repeats all window/editor/text/selection checks; approval never transfers to another target. Continuous voice checkpoints after each run and survives
+or verification. No command asks by name: cut, Enter and tab closure follow the normal confidence rules, and Safari new tab and close tab in Safari, Chrome and Helium (`UNPROMPTED_TABS`) never prompt. A PRESS_CONTROL whose label or link destination matches `COMMITTING_LABEL` always asks, even with --yes; otherwise a PRESS_CONTROL whose label shares a word with the user's click/press/tap/choose phrase (`requested_click`) is allowed, and an unnamed control asks; paste uses the normal confidence threshold. Terminal Y/N approval restores the exact original NSRunningApplication process with a bounded foreground wait, then runtime repeats all window/editor/text/selection checks; approval never transfers to another target. Continuous voice checkpoints after each run and survives
 per-goal failures; queued follow-ups behind a failure are discarded. New utterances
 resume with fresh context. Voice approval polls the terminal's input readiness with a 50 ms bound rather than blocking in input(); spoken stop or capture failure cancels a pending prompt without a keyboard answer. The approval reader checks cancellation before restoration; the runtime checks again immediately after approval returns, before recording rejection or validating/dispatching further actions, and records cancelled rather than rejected. Typed-only approval retains its existing input() path. Spoken stop and Control-C cancel before the next effect;
 capture errors, overload and failed committed prefixes still stop the session.

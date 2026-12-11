@@ -1,4 +1,4 @@
-"""v0.5 hardening contract: one test per plan item (S0, R1–R10, P1–P2, S1–S7), plus invariants that must not move.
+"""v0.4 hardening contract: one test per plan item (S0, R1–R10, P1–P2, S1–S7), plus invariants that must not move.
 
 Written before the fixes (user request, 2026-12-01). Test names carry the plan ID so a failure names its item.
 """
@@ -11,6 +11,7 @@ import os
 import sys
 import tempfile
 import unittest
+from concurrent.futures import Future
 from importlib.metadata import version
 from pathlib import Path
 from threading import Event, Thread
@@ -20,13 +21,15 @@ from unittest.mock import patch
 
 import numpy as np
 
-from app import cli
+from app import cli, decision, runtime
 from app.cli import _parser, _run_voice, _save_report
+from app.config import ConfigurationError
 from app.interactions import InteractionTarget
 from app.models import ActionCandidate
-from app.runtime import run_goal
+from app.runtime import DraftDecision, run_goal
 from app.safety import blocked_goal, disposition
-from test_cli_e2e import FakeDesktop, FakeJev
+from app.voice_status import VoiceStatus
+from test_cli_e2e import FakeDesktop, FakeJev, FINDER, SAFARI, TERMINAL
 from test_speech_e2e import FakeSpeechModel, FakeStreamingSession
 from test_interactions_e2e import InteractionJev, input_setup
 from test_typing_e2e import Jev, Node
@@ -140,7 +143,64 @@ def open_item(url, confidence=0.99):
     return disposition(action, confidence)
 
 
+class LiveClients:
+    """Stand in for TypeSafeClient: record every build and reject chosen keys with one HTTP status."""
+
+    def __init__(self, jev=None):
+        self.built, self.reject, self.jev = [], {}, jev or FakeJev()
+
+    def __call__(self, **options):
+        from typesafe_sdk import TypeSafeError
+
+        if " " in options["api_key"]:
+            raise TypeSafeError("API key must contain only printable ASCII characters without whitespace.")
+        self.built.append(LiveClient(self, options))
+        return self.built[-1]
+
+
+class LiveClient:
+    def __init__(self, owner, options):
+        self.owner, self.key, self.options, self.closed = owner, options["api_key"], options, False
+
+    def system_one(self, state, questions, *, model=None):
+        from typesafe_sdk._core.errors import TypeSafeAPIConnectionError, api_error
+
+        status = self.owner.reject.get(self.key)
+        if status == "offline":
+            raise TypeSafeAPIConnectionError("Connection error")
+        if status:
+            raise api_error(status, None, {})
+        return self.owner.jev.system_one(state, questions, model=model)
+
+    def close(self):
+        self.closed = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+def pending_draft(goal, desktop):
+    """A draft whose provider request has not answered yet."""
+
+    before = desktop.snapshot()
+    return DraftDecision(goal, before, desktop.semantic_menu(goal, before), Future(), monotonic())
+
+
 class HardeningContract(unittest.TestCase):
+
+    def setUp(self):
+        # The live client and key last for a process; no test may see another's.
+        for name in ("app.decision._live", "app.runtime._session_key"):
+            patcher = patch(name, None)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        # A rejected key is located by reading key files; never this Mac's real ones.
+        patcher = patch("app.decision.api_key_locations", return_value=["test key file"])
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     # ---- Section 0: SDK ----
     def test_S0_sdk_is_0_7_6_and_rejects_bad_keys_without_echoing_them(self):
@@ -513,7 +573,7 @@ class HardeningContract(unittest.TestCase):
             speech_model.load_speech_model()
         self.assertEqual(loaded[0].get("revision"), PINNED_MODEL_REVISION)
 
-    # ---- Invariants that must hold before and after v0.5 ----
+    # ---- Invariants that must hold before and after v0.4 ----
     def test_invariant_credentials_never_reach_jev(self):
         client = Jev()
         desktop, *_ = typing_setup()
@@ -784,6 +844,266 @@ class HardeningContract(unittest.TestCase):
         report = run_goal("do something unavailable", desktop, client=Jev(plan=[("UNSUPPORTED", "none", "none")]))
         self.assertEqual((report["outcome"], report["effect_sent"]), ("unsupported", False))
         self.assertIn("TextEdit (the app in front)", report["reason"])
+
+    # ---- v0.4 speed ----
+    def test_L1_live_client_and_key_are_reused_and_replaced_after_rejection(self):
+        key, loads, live = ["good"], [], LiveClients()
+        live.reject.update({"expired": 401, "blocked": 403, "flaky": "offline"})
+        run = lambda: run_goal("Switch to Terminal", FakeDesktop())
+        with (patch("app.decision.TypeSafeClient", live),
+              patch("app.runtime.load_api_key", side_effect=lambda: loads.append(1) or key[0])):
+            for _ in range(3):
+                self.assertEqual(run()["outcome"], "completed")
+            self.assertEqual((len(live.built), len(loads)), (1, 1))
+            options = live.built[0].options
+            self.assertEqual((options["retry"].max_retries, options["retry"].timeout, options["timeout"]), (1, 10, 5))
+            for bad in ("expired", "blocked"):  # HTTP 401, then 403
+                with self.subTest(bad):
+                    runtime._session_key, key[0] = None, bad
+                    report = run()
+                    self.assertEqual((report["outcome"], report["effect_sent"]), ("failed", False))
+                    self.assertTrue(live.built[-1].closed)
+                    self.assertEqual((live.built[-1].key, decision._live, runtime._session_key), (bad, None, None))
+                    self.assertIn("rejected the key from test key file", report["reason"])
+                    key[0] = "fixed-" + bad
+                    self.assertEqual(run()["outcome"], "completed")
+                    self.assertEqual(live.built[-1].key, key[0])
+            # An unreadable key file while naming a rejected key must not keep that key cached.
+            runtime._session_key, key[0] = None, "expired"
+            with patch("app.decision.api_key_locations", side_effect=ConfigurationError("Could not read the key file.")):
+                self.assertEqual(run()["outcome"], "failed")
+            self.assertEqual((decision._live, runtime._session_key), (None, None))
+            # A malformed key fails before any request; fixing it must not need a restart either.
+            runtime._session_key, key[0] = None, "mal formed"
+            self.assertEqual(run()["outcome"], "failed")
+            key[0] = "repaired"
+            self.assertEqual(run()["outcome"], "completed")
+            # A network failure says nothing about the key, so the client stays.
+            runtime._session_key, key[0] = None, "flaky"
+            self.assertEqual(run()["outcome"], "failed")
+            self.assertEqual(decision._live[0], "flaky")
+            # A different key replaces the client and closes the old one.
+            old = live.built[-1]
+            runtime._session_key, key[0] = None, "other"
+            self.assertEqual(run()["outcome"], "completed")
+            self.assertTrue(old.closed)
+            self.assertEqual(decision._live[0], "other")
+            decision.close_live_client()
+            self.assertTrue(live.built[-1].closed)
+
+    def test_L1_overlapping_live_requests_never_share_a_client(self):
+        # Overlapping handshakes on one truststore SSL context would switch its certificate checks off.
+        entered, release = Event(), Event()
+
+        class Held(FakeJev):
+            def system_one(self, state, questions, *, model=None):
+                if not entered.is_set():
+                    entered.set()
+                    release.wait(3)
+
+        live = LiveClients(jev=Held())
+        call = lambda: decision._live_call("key", {}, {}, "model")
+        with patch("app.decision.TypeSafeClient", live):
+            first = Thread(target=call)
+            first.start()
+            self.assertTrue(entered.wait(3))
+            call()
+            self.assertEqual([client.closed for client in live.built], [False, True])
+            release.set()
+            first.join()
+            call()
+            self.assertEqual(len(live.built), 2, "the shared client is reused once it is free")
+
+    def test_L2_draft_miss_waits_only_for_an_injected_client(self):
+        for injected in (False, True):
+            with self.subTest(injected=injected):
+                desktop, jev, pumps = FakeDesktop(), FakeJev(), []
+                draft = pending_draft("Switch to Safari", desktop)
+                # If this answer were ever used, Finder rather than Terminal would open.
+                stale = decision.select_action("Open Finder", {}, desktop.semantic_menu("Open Finder", draft.before),
+                                               client=FakeJev(operation="OPEN_APP", target=FINDER.bundle_id))
+
+                def idle():
+                    pumps.append(jev.calls)
+                    if len(pumps) == (3 if injected else 40):  # 40: fail rather than hang if a miss waits again
+                        draft.future.set_result(stale)
+
+                with patch("app.decision.TypeSafeClient", LiveClients(jev)), patch("app.runtime.load_api_key", return_value="key"):
+                    report = run_goal("Switch to Terminal", desktop, client=jev if injected else None, draft=draft, idle=idle)
+                if injected:
+                    self.assertEqual(pumps[:3], [0, 0, 0], "an injected client must not be called during the draft")
+                else:
+                    self.assertFalse(draft.future.done(), "the final request must not wait for the draft")
+                    self.assertLess(report["draft"]["wait_ms"], 50)
+                    draft.future.set_result(stale)
+                self.assertEqual((report["outcome"], report["draft"]["status"]), ("completed", "miss_text"), report)
+                self.assertEqual((jev.calls, desktop.effects, desktop.active), (1, 1, TERMINAL))
+
+        # The exact text still waits for its own draft, even on the live client.
+        desktop = FakeDesktop()
+        draft = pending_draft("Switch to Terminal", desktop)
+        answer = decision.select_action("Switch to Terminal", {}, draft.menu, client=FakeJev())
+        with patch("app.decision.TypeSafeClient", side_effect=AssertionError("a hit sends no second request")):
+            report = run_goal("Switch to Terminal", desktop, draft=draft,
+                              idle=lambda: draft.future.done() or draft.future.set_result(answer))
+        self.assertEqual((report["outcome"], report["draft"]["status"], desktop.effects), ("completed", "hit", 1), report)
+
+    def test_L2_draft_of_an_earlier_utterance_delays_only_an_injected_client(self):
+        for injected in (False, True):
+            with self.subTest(injected=injected), tempfile.TemporaryDirectory() as directory:
+                desktop, jev, drafts, early = FakeDesktop(), FakeJev(), [], []
+
+                def prepare(text, *args, **kwargs):
+                    drafts.append(pending_draft(text, desktop))
+                    return drafts[-1]
+
+                def wait_until(ready, seconds):
+                    deadline = monotonic() + seconds
+                    while not ready() and monotonic() < deadline:
+                        sleep(0.01)
+
+                def speak(model, on_final, *, on_pause, on_boundary, **kwargs):
+                    on_pause("Switch to Safari")
+                    wait_until(lambda: drafts, 3)
+                    sleep(0.1)
+                    on_boundary(monotonic())  # this utterance ends without a transcript
+                    on_boundary(monotonic())
+                    on_final("Switch to Terminal")
+                    wait_until(lambda: desktop.effects, 0.4 if injected else 3)
+                    early.append(desktop.effects)
+                    drafts[0].future.set_result(None)
+                    return 1
+
+                with (patch("app.speech_runtime.run_live_asr", speak), patch("app.cli.prepare_draft", prepare),
+                      patch("app.decision.TypeSafeClient", LiveClients(jev)), patch("app.runtime.load_api_key", return_value="key")):
+                    _run_voice(voice_args("--draft", report=Path(directory) / "l2.json"), desktop=desktop, client=jev if injected else None,
+                               output=io.StringIO(), speech_model=FakeSpeechModel(), audio_source_factory=object())
+                self.assertEqual(early, [0 if injected else 1])
+                self.assertEqual((desktop.effects, jev.calls), (1, 1))
+
+    def test_L3_catalog_remembers_installed_apps_but_not_missing_ones(self):
+        desktop, lookups = FakeDesktop(), []
+        state = desktop.snapshot()
+        known = {SAFARI.bundle_id, TERMINAL.bundle_id, FINDER.bundle_id}
+        installed = desktop.workspace.URLForApplicationWithBundleIdentifier_
+        desktop.workspace.URLForApplicationWithBundleIdentifier_ = lambda bundle: lookups.append(bundle) or installed(bundle)
+        first = desktop.application_catalog(state)
+        self.assertEqual({item[1] for item in first}, known)
+        lookups.clear()
+        self.assertEqual(desktop.application_catalog(state), first)
+        self.assertFalse(known & set(lookups))
+        desktop.workspace.installed.add("com.apple.Notes")
+        added = desktop.application_catalog(state)
+        self.assertEqual({item[1] for item in added}, known | {"com.apple.Notes"})
+        self.assertEqual([item for item in added if item[1] != "com.apple.Notes"], list(first), "menu order must not move")
+
+    def test_L4_request_is_unchanged_and_criteria_are_computed_once(self):
+        from app.semantics import SemanticMenu
+
+        goal = 'type "hello" and then open Finder'
+        desktop, sent, calls = FakeDesktop(), [], []
+        before = desktop.snapshot()
+        menu = desktop.semantic_menu(goal, before)
+        expected = menu.operation_criteria()
+        original = SemanticMenu.operation_criteria
+
+        class Capture(FakeJev):
+            def system_one(self, state, questions, *, model=None):
+                sent.append(json.dumps([state, {name: question.criteria for name, question in questions.items()}]))
+                return super().system_one(state, questions, model=model)
+
+        with patch.object(SemanticMenu, "operation_criteria", lambda menu: calls.append(1) or original(menu)):
+            decision.select_action(goal, before.provider_state(), menu, client=Capture(operation="STOP", target="none"))
+        self.assertEqual(len(calls), 1)
+        state, criteria = json.loads(sent[0])
+        # Compared as JSON text, so key order counts too.
+        self.assertEqual(json.dumps(state["semantic_options"]["operations"]), json.dumps(
+            {name: {key: value for key, value in facts.items() if key != "available_targets"} for name, facts in expected.items()}))
+        self.assertEqual(json.dumps(criteria["operation"]), json.dumps(
+            {name: None for name, facts in expected.items() if facts["available_targets"]}))
+        for name, facts in expected.items():
+            self.assertEqual(json.dumps(criteria[f"target_{name}"]), json.dumps(
+                {key: None for key in facts["available_targets"]} or {"none": "No grounded target."}))
+
+    def test_L5_thinking_shows_while_waiting_and_the_earlier_state_returns(self):
+        def wait_for_jev(outcome):
+            status, seen, stopping = VoiceStatus(enabled=False), [], Event()
+            status.update("working", "Switch to Terminal")
+
+            def idle():
+                status.thinking(True)
+                seen.append((status.state, status.message))
+                if outcome == "refused" and len(seen) == 1:
+                    status.update("failed", "Busy, say it again")
+                if outcome == "cancelled":
+                    stopping.set()
+                if outcome == "interrupted":
+                    raise KeyboardInterrupt
+
+            class Slow(FakeJev):
+                def system_one(self, state, questions, *, model=None):
+                    sleep(0.15)
+                    if outcome == "error":
+                        raise RuntimeError("offline")
+                    return super().system_one(state, questions, model=model)
+
+            class Desktop(FakeDesktop):
+                def execute(self, action):
+                    seen.append((status.state, status.message))
+                    super().execute(action)
+
+            report = run_goal("Switch to Terminal", Desktop(), client=Slow(), cancel_event=stopping,
+                              idle=idle, idle_end=lambda: status.thinking(False))
+            runtime._JEV_WORKER.submit(lambda: None).result()  # a cancelled request finishes unseen
+            return report["outcome"], seen, (status.state, status.message)
+
+        working, refused = ("working", "Switch to Terminal"), ("failed", "Busy, say it again")
+        for outcome, expected in (("completed", "completed"), ("error", "failed"), ("cancelled", "cancelled"), ("interrupted", "cancelled")):
+            with self.subTest(outcome):
+                result, seen, final = wait_for_jev(outcome)
+                self.assertEqual((result, seen[0], final), (expected, ("thinking", "Switch to Terminal"), working))
+                if outcome == "completed":
+                    self.assertEqual(seen[-1], working, "Working is back before the effect is sent")
+        result, seen, final = wait_for_jev("refused")
+        self.assertEqual((result, seen[1], final), ("completed", refused, refused), "a refusal stays readable")
+
+        status = VoiceStatus(enabled=False)
+        status.update("approval", "Open Finder")
+        for waiting in (True, False):
+            status.thinking(waiting)
+            self.assertEqual((status.state, status.message), ("approval", "Open Finder"))
+        status.update("working", "Open Finder")
+        status.thinking(True)
+        status.update("listening", "more speech")
+        self.assertEqual((status.state, status.message), ("thinking", "Open Finder"))
+        status.update("approval", "Open Finder")
+        self.assertEqual(status.state, "approval")
+
+    def test_L5_voice_session_shows_thinking_then_working_then_the_outcome(self):
+        statuses, seen = [], []
+
+        class Status(VoiceStatus):
+            def __init__(self, **kwargs):
+                super().__init__(enabled=False)
+                statuses.append(self)
+
+        class Watching(FakeJev):
+            def system_one(self, state, questions, *, model=None):
+                deadline = monotonic() + 2
+                while statuses[-1].state != "thinking" and monotonic() < deadline:
+                    sleep(0.01)
+                seen.append(statuses[-1].state)
+                return super().system_one(state, questions, model=model)
+
+        class Desktop(FakeDesktop):
+            def execute(self, action):
+                seen.append(statuses[-1].state)
+                super().execute(action)
+
+        with tempfile.TemporaryDirectory() as directory, patch("app.cli.VoiceStatus", Status):
+            _run_voice(voice_args(report=Path(directory) / "l5.json"), desktop=Desktop(), client=Watching(), output=io.StringIO(),
+                       speech_model=FakeSpeechModel(), audio_source_factory=lambda r, c: ScriptedMicrophone(r, c, utterance()))
+        self.assertEqual((seen, statuses[-1].state), (["thinking", "working"], "completed"))
 
 
 if __name__ == "__main__":

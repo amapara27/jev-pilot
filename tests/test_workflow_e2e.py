@@ -199,7 +199,11 @@ class WorkflowEndToEnd(unittest.TestCase):
             desktop, ax = setup(bundle)
             ax.editor.attrs["AXDescription"] = "Note Body Text View" if bundle == "com.apple.Notes" else "Document Body"
             if bundle == "com.apple.TextEdit":
-                ax.control.attrs["AXTitle"] = "New Document"
+                # As in the real app since v0.4: File > New, proven by a window that wasn't open before.
+                ax.control.attrs["AXTitle"] = "New"
+                ax.application.attrs["AXMenuBar"].attrs["AXChildren"] = [Node(AXRole="AXMenuBarItem", AXTitle="File", AXChildren=[
+                    Node(AXRole="AXMenu", AXChildren=[ax.control])])]
+                ax.application.attrs["AXWindows"] = [ax.window]
             old_row = Node(AXRole="AXRow", AXSelected=True)
             table = Node(AXRole="AXTable", AXSelectedRows=[old_row], AXChildren=[old_row], AXParent=ax.window)
             old_row.attrs["AXParent"] = table
@@ -213,16 +217,20 @@ class WorkflowEndToEnd(unittest.TestCase):
                         new_row = Node(AXRole="AXRow", AXSelected=True, AXParent=table)
                         table.attrs.update(AXSelectedRows=[new_row], AXChildren=[old_row, new_row])
                     else:
-                        editor = Node(**{**ax.editor.attrs, "AXValue": "", "AXSelectedTextRange": (0, 0)})
+                        window = Node(AXRole="AXWindow", AXEnabled=True)
+                        editor = Node(**{**ax.editor.attrs, "AXValue": "", "AXSelectedTextRange": (0, 0), "AXParent": window})
                         editor.writable = set(ax.editor.writable)
-                        ax.editor = editor
-                        ax.window.attrs["AXChildren"][0] = editor
+                        window.attrs["AXChildren"] = [editor]
+                        ax.editor, ax.window = editor, window
+                        ax.application.attrs.update(AXFocusedWindow=window, AXWindows=[*ax.application.attrs["AXWindows"], window])
                     ax.application.attrs["AXFocusedUIElement"] = ax.window
                 return result
             ax.AXUIElementPerformAction = press
             with tempfile.TemporaryDirectory() as directory:
                 path = Path(directory) / "report.json"
-                with patch("sys.stdin.isatty", return_value=True), patch("builtins.input", return_value="y"):
+                # A faked terminal must also fake the typed-ahead flush, which needs a real one.
+                with (patch("sys.stdin.isatty", return_value=True), patch("app.cli.termios.tcflush"),
+                      patch("builtins.input", return_value="y")):
                     status = main([command, "--report", str(path)], desktop=desktop, output=io.StringIO())
                 report = json.loads(path.read_text())
             cases[bundle] = report
@@ -421,7 +429,7 @@ class WorkflowEndToEnd(unittest.TestCase):
             client = ClickJev(plan=[])
             with patch('app.runtime.verify_action', side_effect=lambda *a, **kw: verify_action(*a, timeout_seconds=0, **kw)):
                 result = run_goal('click Downloads', desktop, client=client)
-            # v0.5 R9: a same-window navigation to another URL (a redirect) verifies, under its own reason.
+            # v0.4 R9: a same-window navigation to another URL (a redirect) verifies, under its own reason.
             success = mode in {'link', 'button', 'wrong_destination'}
             self.assertEqual(result['outcome'] == 'completed', success, (mode, result))
             if mode == 'wrong_destination':
@@ -449,7 +457,7 @@ class WorkflowEndToEnd(unittest.TestCase):
                     result = original_press(node, action)
                     if mode in {"new_document", "repeat", "window_drift"}:
                         old_editor = ax.editor
-                        # v0.5 R8: a new document opens in a new window, as in TextEdit; an in-place rebuild doesn't verify.
+                        # v0.4 R8: a new document opens in a new window, as in TextEdit; an in-place rebuild doesn't verify.
                         ax.window = Node(**{**ax.window.attrs, "AXChildren": list(ax.window.attrs["AXChildren"])})
                         ax.editor = Node(**{**old_editor.attrs, "AXValue": "", "AXSelectedTextRange": (0, 0), "AXParent": ax.window})
                         ax.editor.writable = set(old_editor.writable)
@@ -497,7 +505,7 @@ class WorkflowEndToEnd(unittest.TestCase):
                         if bundle == "com.apple.TextEdit":
                             self.assertEqual(report["outcome"], "rejected")
                         else:
-                            # v0.5 P1: a control sharing no word with "press New Document" is never offered or sent.
+                            # v0.4 P1: a control sharing no word with "press New Document" is never offered or sent.
                             self.assertEqual(report["outcome"], "failed")
                             self.assertNotIn("Perform Unknown Task", json.dumps(client.calls))
                     if mode == "repeat":

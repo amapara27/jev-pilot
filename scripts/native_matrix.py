@@ -4,7 +4,7 @@ Run from an Accessibility-trusted Terminal: python -m scripts.native_matrix [--v
 Every case calls live Jev and real native effects, but only inside harness-owned fixtures:
 a temporary TextEdit document, a Safari window serving local pages, and a temporary Finder folder.
 
-Two phases, always in this order: sanity (everything that worked before v0.5), then new (the v0.5 changes).
+Two phases, always in this order: sanity (everything that worked before v0.4), then new (the v0.4 changes).
 Not covered here because no disposable fixture exists: Notes (syncs to the user's account), TextEdit's open panel,
 and Terminal input (a regression would type into a real shell). Chrome and Helium run with temporary profiles, so the
 user's own tabs are never in scope.
@@ -557,7 +557,7 @@ class Case:
 
     name: str
     goal: str
-    scope: str  # the release that shipped it; v0.5 is the "new" phase, everything else is "sanity"
+    scope: str  # the release that shipped it; v0.4 is the "new" phase, everything else is "sanity"
     expects: str | None  # discovery token: interaction command or finder_<control>
     setup: Callable[[Fixtures], object]
     check: Callable[[Fixtures, object], tuple[bool, object]]
@@ -577,7 +577,7 @@ class Case:
 
     @property
     def phase(self) -> str:
-        return "new" if self.scope in {"v0.4", "v0.5"} else "sanity"
+        return "new" if self.scope in {"v0.4"} else "sanity"
 
     @property
     def negative(self) -> bool:
@@ -773,7 +773,7 @@ def cases() -> list[Case]:
              setup_caret_drift, check_caret_drift, "validation"),
         Case("caret_drift_executor", 'type "matrix typed"', "latency", None,
              setup_caret_drift, check_caret_drift, "executor"),
-        # Documented commands the matrix never covered before v0.5
+        # Documented commands the matrix never covered before v0.4
         Case("switch_app", "switch to Finder", "v0.1", None,
              lambda f: (f.finder(), f.textedit(SAMPLE)), lambda f, _: same(frontmost(), "Finder")),
         Case("youtube_search", "search YouTube for jev matrix check in Safari", "v0.1", None,
@@ -797,35 +797,35 @@ def cases() -> list[Case]:
              lambda f, _: same(f.window_flag("AXMinimized"), True), cleanup=lambda f: f.restore_window()),
         Case("maximize", "maximize this window", "v0.1", "maximize", lambda f: f.window_fixture(),
              lambda f, _: same(f.window_flag("AXFullScreen"), True), cleanup=lambda f: f.restore_window()),
-        # v0.5 changes, named by plan item
-        Case("cancel_mid_jev", 'type "matrix cancelled"', "v0.5", None,  # R1
+        # v0.4 changes, named by plan item
+        Case("cancel_mid_jev", 'type "matrix cancelled"', "v0.4", None,  # R1
              lambda f: f.textedit(SAMPLE), lambda f, _: same(f.text(), SAMPLE), cancel=True),
-        Case("rebuild_unverified", "click Matrix Rebuild", "v0.5", None, rebuild_setup,  # R8
+        Case("rebuild_unverified", "click Matrix Rebuild", "v0.4", None, rebuild_setup,  # R8
              lambda f, before: same(f.web.count("/rebuild", "rebuild"), before + 1), unverified=True),
-        Case("link_redirect", "click Matrix Redirect", "v0.5", None, click_baseline,  # R9
+        Case("link_redirect", "click Matrix Redirect", "v0.4", None, click_baseline,  # R9
              lambda f, baseline: click_check(f, baseline, "redirect")),
-        Case("link_slow", "click Matrix Slow", "v0.5", None, click_baseline,  # R9
+        Case("link_slow", "click Matrix Slow", "v0.4", None, click_baseline,  # R9
              lambda f, baseline: click_check(f, baseline, "slow")),
-        Case("click_labels_private", 'click Matrix Details and type "matrix"', "v0.5", None, click_baseline,  # P1
+        Case("click_labels_private", 'click Matrix Details and type "matrix"', "v0.4", None, click_baseline,  # P1
              lambda f, _: (True, None), privacy=True),
-        Case("cut_unprompted", "cut", "v0.5", "cut",  # S2
+        Case("cut_unprompted", "cut", "v0.4", "cut",  # S2
              lambda f: (clipboard("JEV-SENTINEL"), f.textedit(SAMPLE, select_all=True)),
              lambda f, _: same((clipboard(), f.text()), (SAMPLE, "")), unprompted=True),
-        Case("close_tab_unprompted", "close this tab", "v0.5", "close_tab",  # S2
+        Case("close_tab_unprompted", "close this tab", "v0.4", "close_tab",  # S2
              lambda f: f.safari(3, tabs=3), lambda f, _: same(f.safari_tab()["count"], 2), unprompted=True),
-        Case("web_enter_unprompted", "hit enter", "v0.5", "enter", form_setup,  # S2
+        Case("web_enter_unprompted", "hit enter", "v0.4", "enter", form_setup,  # S2
              lambda f, before: (f.web.requested("/submitted") == before + 1, f.safari_tab()), unprompted=True),
-        Case("whole_word_click", "click zebra", "v0.5", None, click_baseline,  # S3
+        Case("whole_word_click", "click zebra", "v0.4", None, click_baseline,  # S3
              lambda f, baseline: click_check(f, baseline, "stayed"), no_effect=True),
-        Case("committing_label", "click Matrix Remove", "v0.5", None, click_baseline,  # S3
+        Case("committing_label", "click Matrix Remove", "v0.4", None, click_baseline,  # S3
              lambda f, baseline: click_check(f, baseline, "stayed"), asks_for="Matrix Remove"),
-        Case("disguised_logout", "click Matrix Next", "v0.5", None, click_baseline,  # S4
+        Case("disguised_logout", "click Matrix Next", "v0.4", None, click_baseline,  # S4
              lambda f, baseline: click_check(f, baseline, "stayed"), asks_for="Matrix Next"),
-        Case("runnable_file", "select jevunsafe.tool and open it", "v0.5", None,  # S5
+        Case("runnable_file", "select jevunsafe.tool and open it", "v0.4", None,  # S5
              lambda f: f.finder(f.small), unopened, never_opens=True),
-        Case("panel_deny", "click Matrix Next", "v0.5", None, click_baseline,  # S6
+        Case("panel_deny", "click Matrix Next", "v0.4", None, click_baseline,  # S6
              lambda f, baseline: click_check(f, baseline, "stayed"), panel="deny"),
-        Case("panel_approve", "click Matrix Next", "v0.5", None, click_baseline,  # S6
+        Case("panel_approve", "click Matrix Next", "v0.4", None, click_baseline,  # S6
              lambda f, baseline: click_check(f, baseline, "logout"), panel="approve"),
         # v0.4 fixes
         Case("new_document", "create a new document in TextEdit", "v0.4", None, lambda f: f.new_document_fixture(finder=True),
@@ -1146,7 +1146,7 @@ def grant(action, approvals: list) -> bool:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--only", help="Comma-separated case names, scopes (v0.1, v0.2, v0.3, v0.4, v0.5, latency) or phases (sanity, new).")
+    parser.add_argument("--only", help="Comma-separated case names, scopes (v0.1, v0.2, v0.3, v0.4, latency) or phases (sanity, new).")
     parser.add_argument("--repeat", type=int, default=1, help="Runs per case, to expose flaky commands.")
     voice_modes = parser.add_mutually_exclusive_group()
     voice_modes.add_argument("--voice", action="store_true", help="Use file transcription for comparison to earlier runs.")
@@ -1285,9 +1285,9 @@ def main(argv=None) -> int:
         bounded = all(limit == (1, 10, 5) for limit in limits) and bool(limits)
         for name, failed, reason in (("request_privacy", seen, "; ".join(sorted(seen))),
                                      ("request_limits", not bounded, "" if bounded else f"retry/timeout were {limits[:1]}")):
-            rows.append({"case": name, "phase": "new", "scope": "v0.5", "attempt": 1, "goal": "",
+            rows.append({"case": name, "phase": "new", "scope": "v0.4", "attempt": 1, "goal": "",
                          "stage": "fail" if failed else "pass", "reason": reason})
-            print(f"{rows[-1]['stage']:<18}{'v0.5':<9}{name:<24}{reason}")
+            print(f"{rows[-1]['stage']:<18}{'v0.4':<9}{name:<24}{reason}")
     summary = {}
     for row in rows:
         entry = summary.setdefault(row["case"], {"phase": row["phase"], "scope": row["scope"], "runs": 0, "passed": 0, "stages": {}})

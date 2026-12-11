@@ -17,7 +17,7 @@ This early macOS command-line release is designed for short, explicit commands. 
 - Copy, cut, paste, undo, and redo in text fields.
 - Delete the word before the caret, insert a new paragraph, and select all text.
 - Click uniquely named Safari links and buttons; duplicate names need a more specific request.
-- Open, switch, and close browser tabs; go back or forward; reload; zoom in, out, or reset.
+- Open, switch, and close tabs in Safari, Chrome and Helium; go back or forward; reload; zoom in, out, or reset.
 - Scroll up or down, or jump to the top or bottom of a page.
 - Search in Finder and scroll Finder's file list.
 - Enter full screen or minimize the current window or a named running app.
@@ -38,7 +38,19 @@ uv tool update-shell
 
 Restart Terminal if needed for the `jvpilot` command to appear on your PATH. To install from a source checkout, see [Local development](#local-development).
 
-The first listening run downloads the Nemotron speech model automatically if it is not already cached. This can take several minutes. Later runs reuse the cached model.
+Then run:
+
+```sh
+jvpilot setup
+```
+
+Setup asks for your TypeSafe key (hidden while you paste it) and tests it with one small request before saving, helps you turn on each macOS permission, and offers to download the speech model. It skips whatever is already done, so you can run it again at any time, for example to replace a key TypeSafe rejects or after a permission change makes you reopen Terminal. `jvpilot setup --check` shows what's ready without changing anything.
+
+When it says you're ready, go to [Start and stop listening](#start-and-stop-listening).
+
+### Set up by hand instead
+
+If you skip the model download in setup, the first listening run downloads the Nemotron speech model automatically. This can take several minutes. Later runs reuse the cached model.
 
 Create the configuration directory:
 
@@ -54,7 +66,7 @@ TYPESAFE_API_KEY=your_key_here
 
 Keep this file private. You can also set `TYPESAFE_API_KEY` in your shell. The environment variable takes precedence, followed by a source checkout's `.env`, then the user configuration file above. Installed use does not load `.env` files from the current directory or `site-packages`.
 
-## Grant macOS permissions
+#### Grant macOS permissions
 
 Allow **Microphone** access for the Terminal/Python host macOS identifies when you first listen. If access was denied, check **System Settings → Privacy & Security → Microphone**.
 
@@ -116,7 +128,7 @@ Stop by saying **“stop listening,” “stop pilot,”** or **“quit pilot.�
 | Visit a website | “go to YouTube” · “go to stripe dot com” |
 | Choose a browser | “open example.com in Chrome” |
 | Search Google | “google best ramen near me” |
-| Search YouTube | “search for Messi soccer videos on YouTube” |
+| Search YouTube | “search for Messi soccer videos on YouTube” · “in YouTube, search for lofi hip hop” |
 | Search in a named browser | “search YouTube for lofi hip hop in Safari” |
 | Dictate into the focused field | “type hello world” |
 | Dictate, then press Enter | “type hello world and hit enter” |
@@ -153,6 +165,12 @@ Text commands need an editable field; select-all also needs existing text. Typin
 
 Nothing is retried blindly. If a result can't be confirmed, Jev Pilot stops and tells you. For module-level detail, see [the architecture guide](docs/ARCHITECTURE.md).
 
+## Speed
+
+From the end of a command (releasing Right Option) to the action happening in the app took a median of 0.71 seconds (90th percentile 1.0 s) across 44 test commands on an Apple Silicon Mac in December 2026. Jev's decision is about 0.1 seconds of that; the rest is reading the screen, acting, and confirming the result. The status panel shows **Thinking** while Jev decides.
+
+Jev Pilot keeps its connection to TypeSafe open between commands, so a follow-up within about 30 seconds skips setting up a new connection. In testing this cut a Jev request from 144 ms to 92 ms (median), and the Jev step in the full voice test from 145 ms to 107 ms. With `--draft`, a partial transcript that turns out wrong no longer delays the final request.
+
 ## Cost
 
 Jev Pilot itself is free, and speech transcription on your Mac costs nothing. The only cost is TypeSafe's charge for Jev decisions, which is based on input tokens (the text sent to Jev).
@@ -169,7 +187,7 @@ For comparison, paid plans for HeyClicky, a subscription desktop assistant, cost
 
 ## Limits and privacy
 
-Menus must expose supported English labels. Tab commands (new, close, next, previous and named) are tested in Safari, Chrome and Helium. History, reload and zoom controls are tested in Safari; other browsers vary. Quitting apps, creating Terminal windows, submitting Terminal commands, and choosing a Music playlist are not supported. Secure, read-only, or unreadable text fields cannot be edited.
+Menus must expose supported English labels. Safari clicks can miss controls far down large pages, because Jev Pilot reads a limited number of page elements; a fix is planned for the next release. Tab commands (new, close, next, previous and named) are tested in Safari, Chrome and Helium. History, reload and zoom controls are tested in Safari; other browsers vary. Quitting apps, creating Terminal windows, submitting Terminal commands, and choosing a Music playlist are not supported. Secure, read-only, or unreadable text fields cannot be edited.
 
 An `unsupported` result means no suitable action was available. An `unverified` result means an action may have happened, but Jev Pilot could not confirm it. Check the app before repeating a command, especially note creation or typing.
 
@@ -186,6 +204,7 @@ Link destinations, full file paths, document text and clipboard contents stay lo
 
 ## Troubleshooting
 
+- **Something isn't set up:** run `jvpilot setup --check`, then `jvpilot setup` to fix what it lists.
 - **Check speech without desktop actions:** run `jvpilot --transcribe-only`, speak a few phrases, then press Control-C. This does not call Jev or require an API key or Accessibility access.
 - **Commands split too early:** increase the pause, for example `jvpilot --listen --always-on --auto-approve-basic --silence-ms 900`. Lower it for faster turn-taking.
 - **Quiet speech is missed:** lower `--speech-threshold` slightly from its default `0.012`; raise it if background noise triggers utterances.
@@ -195,6 +214,8 @@ Link destinations, full file paths, document text and clipboard contents stay lo
 - **Share a failure:** the latest session report is saved after each command to `~/Library/Application Support/Jev Pilot/Reports/python-cli-last.json`. Use `--report .build/my-session.json` to choose another path. Remove private transcript or dictation content before sharing.
 
 ## Roadmap
+
+Future work focuses on commands that are faster to say than to do by hand, such as searching a site, filling in a form, or chaining several steps, rather than one-key actions like reload. Existing commands stay.
 
 ### Next release: everyday control
 
@@ -246,8 +267,8 @@ python -m scripts.native_matrix                 # run every case once
 python -m scripts.native_matrix --only v0.2 --repeat 3
 python -m scripts.native_matrix --only latency
 python -m scripts.native_matrix --only v0.3     # new editing and named-click checks
-python -m scripts.native_matrix --only sanity   # everything that worked before v0.5
-python -m scripts.native_matrix --only new      # the v0.5 changes
+python -m scripts.native_matrix --only sanity   # everything that worked before v0.4
+python -m scripts.native_matrix --only new      # the v0.4 changes
 python -m scripts.native_matrix --voice         # file transcription for historical comparisons
 python -m scripts.native_matrix --live-voice --draft
 python -m scripts.native_matrix --live-voice --push-to-talk
@@ -255,7 +276,7 @@ python -m scripts.native_matrix --live-voice --push-to-talk
 
 The matrix opens its own disposable TextEdit document, Safari window and Finder folder, then checks results independently using AppleScript, page events and Accessibility reads. The latency cases move the fixture caret after Jev chooses an insertion and verify that the document stays untouched. Live voice replays synthesized speech at microphone pace and measures from the speech boundary or simulated key release to dispatch completion. It always runs the sanity phase before the new phase, records only the names of privacy problems in live requests (never their content), saves results to `.build/native-matrix.json`, and exits nonzero if any case does not pass. The panel cases move the pointer briefly to click Approve and Deny. Leave the Mac alone while it runs, because it moves focus between apps and uses your clipboard (plain text is restored afterward).
 
-The v0.5 release gate runs everything that needs no live services: dependency pins, compilation, the offline suite compared with a recorded baseline, and the hardening contract in `tests/test_hardening_e2e.py`. Record the baseline once with `python -m scripts.v05_gate --record-baseline`, then run `python -m scripts.v05_gate`. Add `--native` in an Accessibility-trusted Terminal to also run the native matrix. Leave the Mac alone while it runs, because it moves focus between apps and overwrites your clipboard.
+The release gate runs everything that needs no live services: dependency pins, compilation, the offline suite compared with a recorded baseline, and the hardening contract in `tests/test_hardening_e2e.py`. Record the baseline once with `python -m scripts.v04_gate --record-baseline`, then run `python -m scripts.v04_gate`. Add `--native` in an Accessibility-trusted Terminal to also run the native matrix. Leave the Mac alone while it runs, because it moves focus between apps and overwrites your clipboard.
 
 See [the architecture guide](docs/ARCHITECTURE.md) for implementation details. Restart the listener after changing code.
 

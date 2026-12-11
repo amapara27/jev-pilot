@@ -265,7 +265,7 @@ class SpeechToActionEndToEnd(unittest.TestCase):
                 self.assertEqual(report["drafts"], {"calls": 1, "wasted": int(draft_status != "hit")})
                 self.assertEqual(len(client.calls), expected_calls)
                 self.assertNotEqual(provider_threads[0], main_thread)
-                # v0.5 R1: live calls run on the Jev worker so the panel keeps pumping and Stop stays instant.
+                # v0.4 R1: live calls run on the Jev worker so the panel keeps pumping and Stop stays instant.
                 self.assertNotIn(main_thread, provider_threads[1:])
                 self.assertEqual(len(provider_threads), expected_calls)
                 self.assertEqual(pre_final_effects, [[]])

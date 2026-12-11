@@ -12,6 +12,7 @@ STATES = {'loading': ('Loading', 'hourglass', 'secondaryLabelColor'),
           'ready': ('Ready', 'mic', 'secondaryLabelColor'),
           'listening': ('Listening', 'waveform', 'systemRedColor'),
           'processing': ('Transcribing', 'text.bubble', 'controlAccentColor'),
+          'thinking': ('Thinking', 'ellipsis.circle', 'controlAccentColor'),
           'working': ('Working', 'bolt.fill', 'controlAccentColor'),
           'approval': ('Approval needed', 'hand.raised.fill', 'systemOrangeColor'),
           'completed': ('Completed', 'checkmark.circle.fill', 'systemGreenColor'),
@@ -131,6 +132,14 @@ class VoiceStatus:
             if state == 'approval' and self.state != 'approval':
                 self.answer = None  # a click from an earlier approval never carries over
             self.state, self.message = state, message
+
+    def thinking(self, waiting):
+        """Swap Working and Thinking around a Jev request; approvals and refusals stay as they are."""
+
+        shown, wanted = ('working', 'thinking') if waiting else ('thinking', 'working')
+        with self.lock:
+            if self.state == shown:
+                self.state = wanted
 
     def _answer(self, approved):
         with self.lock:
