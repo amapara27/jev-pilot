@@ -7,6 +7,7 @@ import re
 from urllib.parse import urlsplit
 
 from .models import ActionCandidate, JSONValue
+from .agent_control import agent_prompt
 from .web_navigation import SITE_FIRST_SEARCH, WEB_OPERATIONS, navigation_spans, normalize_web_url, search_url, suffix_search_span
 from .interactions import PATTERNS, QUOTES, command_actions, action_operation
 
@@ -121,10 +122,13 @@ class SemanticMenu:
         }
         action = None
         if operation in {'KEYBOARD_ACTION', 'SCROLL'}:
+            description = f"{target['label']} in the focused app."
+            if self.intent.get('mode') == 'agent':
+                description = f"Send this prompt to {self.intent['name']}? {self.payloads['span_0']['text']!r}"
             action = ActionCandidate(f'{operation}:{target_id}', operation,
                                      {'element_id': target_id, 'bundle_identifier': target['bundle_identifier'],
                                       'command': target['command'], 'requires_confirmation': target['requires_confirmation']},
-                                     f"{target['label']} in the focused app.")
+                                     description)
         elif operation in {"OPEN_APP", "FOCUS_APP", "OPEN_APP_FOR_TEXT", "FOCUS_APP_FOR_TEXT", "OPEN_APP_FOR_WORKFLOW", "FOCUS_APP_FOR_WORKFLOW"}:
             kind = "FOCUS_APP" if operation.startswith("FOCUS_APP") else "OPEN_APP"
             parameters = {"bundle_identifier": target_id, "name": target["name"]}
@@ -233,6 +237,13 @@ def extract_payloads(goal: str) -> dict[str, dict[str, JSONValue]]:
         raise SemanticError("The transcription cannot be empty.")
     if len(goal) > MAX_GOAL_CHARACTERS:
         raise SemanticError("The goal exceeds the local 8192-character limit.")
+    prompt = agent_prompt(goal)
+    if prompt:
+        value = goal[prompt.start:prompt.end]
+        if not value.strip() or value in {'""', '“”', "''"}:
+            raise SemanticError("The agent prompt is empty.")
+        return {"none": {"description": "No payload."},
+                "span_0": {"start": prompt.start, "end": prompt.end, "text": value}}
     spans: list[tuple[int, int]] = []
 
     def add(start: int, end: int) -> None:
@@ -293,6 +304,9 @@ def requested_click(goal: str, label: str) -> bool:
 def required_workflow_operations(goal: str) -> set[str]:
     """Recognize supported completion requirements while shielding quoted/typed text."""
 
+    prompt = agent_prompt(goal)
+    if prompt:
+        return {'TYPE_TEXT', 'KEYBOARD_ACTION'} if prompt.send else {'TYPE_TEXT'}
     command = re.sub(r'"(?:\\.|[^"\\])*"|“[^”]*”|(?<!\w)\x27[^\x27]*\x27(?!\w)', lambda match: " " * len(match.group()), goal)
     typing = re.search(r"\b(?:type|write|dictate|insert)\s+", command, re.IGNORECASE)
     search = re.search(SITE_FIRST_SEARCH + r"|\b(?:google\s+|search\s+(?:(?:the\s+)?web|google|youtube)(?:\s+for)?\s+)", command, re.IGNORECASE)

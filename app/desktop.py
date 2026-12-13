@@ -12,6 +12,8 @@ from ApplicationServices import kAXErrorNoValue
 from Foundation import NSDate, NSRunLoop, NSBundle, NSURL
 
 from .models import ActionCandidate
+from .agent_control import AGENTS, agent_prompt, message_field
+from .window_layout import layout_steps
 from .decision import MAX_CHOICE_OPTIONS
 from .semantics import SemanticMenu, extract_payloads, requested_click, required_workflow_operations
 from .text_input import NativeText, TextField, TextInputError
@@ -86,6 +88,11 @@ class MacDesktop:
             for app in state.running + ((state.active,) if state.active else ()):
                 if app.bundle_id not in catalog:
                     catalog[app.bundle_id] = (app.name, app.bundle_id, (app.name.casefold(),))
+        # The Codex bundle can be installed under the display name ChatGPT.
+        for alias, bundle in AGENTS.items():
+            if bundle in catalog:
+                name, _, aliases = catalog[bundle]
+                catalog[bundle] = (name, bundle, tuple(sorted({*aliases, alias})))
         # ponytail: an app uninstalled mid-session stays listed until chosen, when validate_action rechecks it.
         # Misses are never remembered, so a new install shows up.
         installed = self.__dict__.setdefault("_installed", set())
@@ -166,6 +173,12 @@ class MacDesktop:
         workflow_targets, document_url, current_browser_url = (), None, None
         if trusted:
             application = self.text.application(active.pid)
+            if active.bundle_id in AGENTS.values() and getattr(self, '_electron_pid', None) != active.pid:
+                # Some Electron versions already expose the tree and reject this optional hint.
+                result = ax.AXUIElementSetAttributeValue(application, 'AXManualAccessibility', True)
+                diagnostics['manual_accessibility_ax_error'] = int(result)
+                if result in (0, -25205):
+                    self._electron_pid = active.pid
             error, window = ax.AXUIElementCopyAttributeValue(application, "AXFocusedWindow", None)
             diagnostics['application_resolution'] = dict(self.text.application_resolution)
             diagnostics["focused_window_ax_error"] = int(error)
@@ -208,7 +221,8 @@ class MacDesktop:
     def recheck(self, action: ActionCandidate, before: DesktopState) -> DesktopState:
         """Refresh the chosen action's facts while retaining scans needed to prove uniqueness."""
 
-        if action.kind in {"CREATE_NOTE", "SELECT_ITEM", "OPEN_ITEM", "PRESS_CONTROL"}:
+        if (action.kind in {"CREATE_NOTE", "SELECT_ITEM", "OPEN_ITEM", "PRESS_CONTROL"}
+                or getattr(self, 'agent_bundle', None) and action.kind in {'TYPE_TEXT', 'FOCUS_FIELD', 'KEYBOARD_ACTION'}):
             return self.snapshot()
         native_app = self.frontmost()
         if native_app is None or self._app(native_app) != before.active:
@@ -302,6 +316,57 @@ class MacDesktop:
                 "default_browser": bundle_id == default_browser,
             }
         required = required_workflow_operations(goal)
+        placements = layout_steps(goal)
+        if placements:
+            bundles = []
+            for name, _ in placements:
+                if len(placements) == 1 and name in {'this', 'it', 'this window', 'the window', 'current window'}:
+                    bundles.append(state.active.bundle_id)
+                    continue
+                matches = [key for key, facts in targets.items() if facts.get('scope') == 'application'
+                           and facts['running'] and name in {facts['name'].casefold(), *facts['aliases']}]
+                if len(matches) != 1 or len(targets[matches[0]]['process_identifiers']) != 1 or matches[0] in bundles:
+                    raise DesktopError('Window layout needs distinct, uniquely named running apps.')
+                bundles.append(matches[0])
+            index = getattr(self, 'layout_index', 0)
+            bundle, command = bundles[index], placements[index][1]
+            choices = {'none': targets['none']}
+            if state.active.bundle_id == bundle:
+                choices.update({item.id: item.provider_target() for item in state.interaction_targets
+                                if item.command == command})
+                if len(choices) == 1:
+                    raise DesktopError('This window or display does not support the requested placement.')
+            else:
+                choices[bundle] = targets[bundle]
+            return SemanticMenu(goal, choices, {'none': payloads['none']},
+                                {'mode': 'layout', 'bundle': bundle,
+                                 'operations': ['FOCUS_APP_FOR_WORKFLOW', 'KEYBOARD_ACTION', 'STOP', 'UNSUPPORTED']})
+        prompt = agent_prompt(goal)
+        if prompt:
+            app = targets.get(prompt.bundle)
+            if not app:
+                raise DesktopError('The requested desktop agent is not installed.')
+            if len(app['process_identifiers']) > 1 and not app['active']:
+                raise DesktopError('More than one agent process is running. Focus the intended chat first.')
+            choices = {'none': targets['none'], prompt.bundle: app}
+            operations = ['OPEN_APP_FOR_TEXT', 'FOCUS_APP_FOR_TEXT', 'STOP', 'UNSUPPORTED']
+            if app['active']:
+                field = message_field(state.text_fields, self.text)
+                if not field or state.editor_diagnostics.get('scan_limit_reached'):
+                    raise DesktopError('No unique agent message box was found. Open a chat and try again.')
+                if not field.focused or field.value == '' and field.selection == (0, 0):
+                    choices[field.id] = {**field.provider_target(), 'label': 'Message box'}
+                    operations.extend(['FOCUS_FIELD', 'TYPE_TEXT'])
+                elif prompt.send and field.value == goal[prompt.start:prompt.end]:
+                    operations.append('KEYBOARD_ACTION')
+                    for item in state.interaction_targets:
+                        if item.command == 'enter' and item.field_id == field.id:
+                            choices[item.id] = item.provider_target()
+                else:
+                    raise DesktopError('The agent message box has a draft or an unreadable caret. Clear it first.')
+            name = next(alias.title() for alias, bundle in AGENTS.items() if bundle == prompt.bundle)
+            return SemanticMenu(goal, choices, payloads, {'mode': 'agent', 'name': name,
+                                                         'bundle': prompt.bundle, 'operations': operations})
         if required and required <= WEB_OPERATIONS:
             # A web command ending in one installed browser's name has settled the browser, and that tail isn't query text.
             endings = {bundle: match for bundle, facts in targets.items() if facts.get("is_browser")
@@ -349,6 +414,9 @@ class MacDesktop:
                 # Whole words only: "click art" must not press "Start".
                 matches = exact or [item for item in controls if name and re.search(
                     r"(?<!\w)" + re.escape(name) + r"(?!\w)", item.label.casefold())]
+                if state.active and state.active.bundle_id in AGENTS.values():
+                    # "Allow" must never accidentally press "Always Allow" or "Don't Allow".
+                    matches = exact
                 if len(matches) > 1 or any(item.ambiguous for item in matches):
                     raise DesktopError('More than one matching control, or the page scan is incomplete. '
                                        'Say a unique full button or link name; no click was sent.')
@@ -427,6 +495,9 @@ class MacDesktop:
         if {'PRESS_CONTROL', 'TYPE_TEXT'} <= required and state.active:
             return {'mode':'workflow', 'bundle':state.active.bundle_id,
                     'operations':['PRESS_CONTROL', 'FOCUS_FIELD', 'TYPE_TEXT', 'KEYBOARD_ACTION', 'SCROLL', 'STOP', 'UNSUPPORTED']}
+        if required == {'PRESS_CONTROL'} and state.active and re.match(r'\s*(?:click|press|tap|choose)\b', goal, re.I):
+            return {'mode': 'workflow', 'bundle': state.active.bundle_id,
+                    'operations': ['PRESS_CONTROL', 'STOP', 'UNSUPPORTED']}
         # Narrow oversized app heads without changing established smaller-catalog typing choices.
         # Counts every installed app: privacy pruning must not widen what typing can choose from.
         if 'TYPE_TEXT' in required and state.active and installed > MAX_CHOICE_OPTIONS:
@@ -471,6 +542,14 @@ class MacDesktop:
             raise DesktopError("The foreground app changed while deciding or approving.")
         # The menu rebuilt after this check must look this app up again, so a removed target is never dispatched.
         getattr(self, "_installed", set()).discard(action.parameters.get("bundle_identifier"))
+        if getattr(self, 'agent_bundle', None) and action.kind in {'FOCUS_FIELD', 'TYPE_TEXT', 'KEYBOARD_ACTION'}:
+            field = message_field(fresh.text_fields, self.text)
+            identifier = action.parameters['element_id']
+            if action.kind == 'KEYBOARD_ACTION':
+                identifier = next((item.field_id for item in fresh.interaction_targets if item.id == identifier), None)
+            if (fresh.active.bundle_id != self.agent_bundle or fresh.editor_diagnostics.get('scan_limit_reached')
+                    or not field or field.id != identifier):
+                raise TextInputError('The agent message box changed or became ambiguous. No input was sent.')
         if action.kind in {'KEYBOARD_ACTION', 'SCROLL'}:
             window_command = action.parameters.get('command') in WINDOW_COMMANDS
             if not window_command and before.browser_url != fresh.browser_url:
@@ -528,6 +607,10 @@ class MacDesktop:
                 if frontmost is None or int(frontmost.processIdentifier()) != target.pid:
                     return False
                 application = self.text.application(target.pid)
+                if target.command == 'enter' and target.bundle in AGENTS.values():
+                    current = self.text.recheck(target.editor, application, target.window)
+                    if not current or not self.text.same_target(target.editor, current, typing=True):
+                        return False
                 return (self.text.equal(self.text.read(application, 'AXFocusedWindow'), target.window)
                         and (not target.focus_sensitive or self.text.equal(self.text.read(application, 'AXFocusedUIElement'), target.focused)))
 

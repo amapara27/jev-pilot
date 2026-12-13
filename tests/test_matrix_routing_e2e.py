@@ -15,6 +15,7 @@ from scripts.native_matrix import cases
 OPERATIONS = {"type_text": {"TYPE_TEXT"}, "open_app": set(), "open_website": {"OPEN_WEBSITE"},
               "google_search": {"SEARCH_WEB"}, "finder_search": {"SEARCH"},
               "caret_drift_validation": {"TYPE_TEXT"}, "caret_drift_executor": {"TYPE_TEXT"},
+              "agent_button": {"PRESS_CONTROL"},
               "named_link": {"PRESS_CONTROL"}, "named_button": {"PRESS_CONTROL"}, "ambiguous_click": {"PRESS_CONTROL"},
               "switch_app": set(), "youtube_search": {"SEARCH_WEB"}, "youtube_first": {"SEARCH_WEB"},
              "new_document": {"PRESS_CONTROL"}, "new_document_typed": {"PRESS_CONTROL", "TYPE_TEXT"}, "cancel_mid_jev": {"TYPE_TEXT"},
@@ -48,7 +49,7 @@ class MatrixRoutingEndToEnd(unittest.TestCase):
                 self.assertEqual(blocked_goal(case.goal), case.blocked)
                 if case.blocked:
                     continue
-                if case.name == "type_then_enter":
+                if case.name in {"type_then_enter", "agent_prompt"}:
                     self.assertEqual((commands, required), (["enter"], {"TYPE_TEXT", "KEYBOARD_ACTION"}))
                 elif case.name in OPERATIONS:
                     self.assertEqual(required, OPERATIONS[case.name])

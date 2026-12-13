@@ -16,12 +16,30 @@ This early macOS command-line release is designed for short, explicit commands. 
 - Create a note in Apple Notes or a document in TextEdit, then dictate its contents.
 - Copy, cut, paste, undo, and redo in text fields.
 - Delete the word before the caret, insert a new paragraph, and select all text.
-- Click uniquely named Safari links and buttons; duplicate names need a more specific request.
+- Click uniquely named native buttons and Safari links and buttons.
 - Open, switch, and close tabs in Safari, Chrome and Helium; go back or forward; reload; zoom in, out, or reset.
 - Scroll up or down, or jump to the top or bottom of a page.
 - Search in Finder and scroll Finder's file list.
 - Enter full screen or minimize the current window or a named running app.
 - Run multiple commands in one listening session.
+
+### Desktop agents and window layout (unreleased)
+
+These commands are available in the source checkout. Open the intended chat in Claude or Codex before you start.
+
+| Say | What happens |
+|---|---|
+| “Ask Claude to explain this function” | Types “explain this function” in the current chat and asks before sending. |
+| “Switch to Codex and type review the tests” | Leaves the prompt in the message box as a draft. |
+| “Switch to Codex, type review the tests, and send” | Checks the prompt and asks before pressing Enter. |
+| “Click Allow” | Looks for a unique button in the front window and asks before granting permission. |
+| “Put Claude on the left and Codex on the right” | Places the two running apps on the primary display, one at a time. |
+| “Put this window on the left” | Uses the left half of the current display. |
+| “Move this to my other monitor” | Centers the window on the other display when two displays are connected. |
+
+Agent prompts need a single recognizable, empty message box. Say the full button label for agent clicks. Jev Pilot uses the current conversation and includes the spoken prompt in the request to Jev. Check the conversation and text before approving. Denying a send leaves the draft in place. After Enter, Jev Pilot checks that the same box cleared. This cannot confirm delivery to the service. If the result is unclear, check the chat before trying again.
+
+Window placement requires a movable, resizable window outside full screen. If a later step fails, earlier changes stay in place.
 
 More complex workflows can stop when Jev Pilot cannot find or verify a required control.
 
@@ -96,11 +114,12 @@ jvpilot --listen --yes
 
 Approval is only asked for higher-risk actions, even with `--yes`:
 
+- pressing Enter in Claude or Codex, including sending an agent prompt;
 - a control whose label or link destination sends, commits, grants, removes or signs in or out, such as Send, Submit, Pay, Checkout, Allow, Accept, Add to cart, Uninstall, Don't Save, Share, Sign in or Sign out;
 - a control you didn't name, and any web-page control you didn't name;
 - any action Jev is unsure about (low confidence), except opening a Safari tab or closing a tab in Safari, Chrome or Helium.
 
-Cutting text, pressing Enter and closing tabs no longer ask by themselves, and opening a Safari tab, or closing a tab in Safari, Chrome or Helium, never asks. A named click such as “click the ESPN video” is pressed without asking unless it matches the list above. A link's destination is checked on your Mac, so a harmless-looking “Next” link that goes to a logout page still asks. Safety blocks and result checks stay active: password, payment, purchase and deletion requests, Terminal input, and opening apps, scripts, installers or aliases to them are refused.
+Cutting text, pressing Enter outside Claude and Codex and closing tabs follow the usual confidence checks. Opening a Safari tab or closing a tab in Safari, Chrome or Helium never asks. A named click such as “click the ESPN video” is pressed without asking unless it matches the list above. A link's destination is checked on your Mac, so a harmless-looking “Next” link that goes to a logout page still asks. Safety blocks and result checks stay active. Password, payment, purchase and deletion requests, Terminal input, and opening apps, scripts, installers or aliases to them are refused.
 
 Then:
 
@@ -222,7 +241,6 @@ Future work focuses on commands that are faster to say than to do by hand, such 
 - **Click things by name:** “click Sign in” · “open the Pricing link”, for buttons and links on web pages and in apps.
 - **Voice text editing:** “delete the last word” · “replace Tuesday with Wednesday” · “new paragraph” · “select the last sentence”.
 - **Media and system controls:** “pause music” · “next song” · “play my Main playlist” · “volume to 30” · “turn on dark mode”.
-- **Window layout:** “put Safari on the left half” · “move this window to the other screen”.
 - **Quit apps and close windows:** “quit Music” · “close this window”, with approval whenever unsaved work could be lost.
 
 ### Later: multi-step commands
@@ -268,7 +286,8 @@ python -m scripts.native_matrix --only v0.2 --repeat 3
 python -m scripts.native_matrix --only latency
 python -m scripts.native_matrix --only v0.3     # new editing and named-click checks
 python -m scripts.native_matrix --only sanity   # everything that worked before v0.4
-python -m scripts.native_matrix --only new      # the v0.4 changes
+python -m scripts.native_matrix --only v0.5     # local Chrome agent fixture and TextEdit window placement
+python -m scripts.native_matrix --only new      # v0.4 and v0.5 cases
 python -m scripts.native_matrix --voice         # file transcription for historical comparisons
 python -m scripts.native_matrix --live-voice --draft
 python -m scripts.native_matrix --live-voice --push-to-talk

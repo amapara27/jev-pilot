@@ -72,6 +72,7 @@ def build_questions(menu: SemanticMenu, operations: Mapping[str, dict]) -> dict[
         "For a plain app-open/focus request use ordinary OPEN_APP/FOCUS_APP; use preparations only when another requested effect remains. "
         "Use field labels to distinguish a document body from search/address inputs. "
         "Do not type into a different field merely because it is focused. "
+        "For agent prompts, type the prompt once. When next_command is enter, choose KEYBOARD_ACTION to send with no payload. "
         "For a new note, activate Notes with an APP_FOR_WORKFLOW operation if needed, "
         "carrying the future typing span or none. Then choose CREATE_NOTE before typing; "
         "CREATE_NOTE may carry that same span without insertion. Never overwrite an existing note instead. "

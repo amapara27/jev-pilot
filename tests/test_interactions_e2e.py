@@ -80,6 +80,71 @@ class InteractionJev(Jev):
 class InputActionsEndToEnd(unittest.TestCase):
     """Persist verified workflows and prove unavailable or stale effects stay unsent."""
 
+    def test_agent_prompt_and_approved_enter(self):
+        """Use the real loop, with a fake Electron editor and no network or real submission."""
+
+        records = {}
+        for mode in ('ask', 'draft_only', 'cancel', 'drift', 'newline', 'existing', 'search', 'duplicate', 'late_duplicate'):
+            claude = mode in {'ask', 'cancel', 'search'}
+            bundle = 'com.anthropic.claudefordesktop' if claude else 'com.openai.codex'
+            goal = ('ask Claude to explain copy and paste' if claude else
+                    'switch to Codex, type "explain copy and paste"' + ('' if mode == 'draft_only' else ' and send'))
+            desktop, ax, quartz, workspace = input_setup(bundle=bundle, value='private draft' if mode == 'existing' else '',
+                                                        focused=mode != 'ask')
+            workspace.URLForApplicationWithBundleIdentifier_ = lambda key: object() if key == bundle else None
+            workspace.localizedName = lambda: 'Claude' if claude else 'Codex'
+            ax.editor.attrs.update(AXDOMClassList=['ProseMirror'], AXDescription='Search' if mode == 'search' else 'Message')
+            def add_composer():
+                duplicate = Node(**ax.editor.attrs)
+                duplicate.writable = ax.editor.writable
+                ax.window.attrs['AXChildren'].append(duplicate)
+
+            if mode == 'duplicate':
+                add_composer()
+            sent, approvals = [], []
+
+            def submit(pid, event):
+                if event['down']:
+                    sent.append(ax.editor.attrs['AXValue'])
+                    ax.editor.attrs.update(AXValue='\n' if mode == 'newline' else '', AXSelectedTextRange=(0, 0))
+
+            def approve(action):
+                approvals.append(action.kind)
+                if mode == 'drift':
+                    ax.editor.attrs['AXValue'] = 'changed'
+                if mode == 'late_duplicate':
+                    add_composer()
+                return mode != 'cancel'
+
+            quartz.CGEventPostToPid = submit
+            plan = [('FOCUS_FIELD', 'editor', 'span_0')] if mode == 'ask' else []
+            if mode == 'ask':
+                desktop.applications = (('Claude', bundle, ('claude',)),)
+                workspace.bundle = 'com.apple.TextEdit'
+
+                def activate(url, configuration, callback):
+                    workspace.bundle = bundle
+                    callback(workspace, None)
+
+                workspace.openApplicationAtURL_configuration_completionHandler_ = activate
+                plan.insert(0, ('OPEN_APP_FOR_TEXT', bundle, 'span_0'))
+            plan += [('TYPE_TEXT', 'editor', 'span_0'), ('KEYBOARD_ACTION', 'action:enter', 'none')]
+            client = InteractionJev(plan=plan)
+            result = records[mode] = run_goal(goal, desktop, client=client, approve=approve)
+            self.assertNotIn('private draft', str(client.calls))
+            self.assertIn(('AXManualAccessibility', True), ax.effects)
+            self.assertEqual(sent, ['explain copy and paste'] if mode in {'ask', 'newline'} else [], result)
+            self.assertEqual(approvals, ['KEYBOARD_ACTION'] if mode in {'ask', 'cancel', 'drift', 'newline', 'late_duplicate'} else [], result)
+            if mode in {'existing', 'search', 'duplicate'}:
+                self.assertFalse(result['effect_sent'], result)
+                self.assertFalse(client.calls)
+            else:
+                expected = {'cancel': 'rejected', 'drift': 'failed', 'late_duplicate': 'failed', 'newline': 'unverified'}.get(mode, 'completed')
+                self.assertEqual(result['outcome'], expected, result)
+                self.assertEqual(ax.effects.count(('AXSelectedText', 'explain copy and paste')), 1)
+        Path('.build').mkdir(exist_ok=True)
+        Path('.build/agent-prompt-e2e.json').write_text(json.dumps(records, indent=2))
+
     def test_type_then_enter_and_literal_payload(self):
         records = []
         for goal, text, payload in [('type "hello and press enter"', 'hello and press enter', 'span_0'),
@@ -96,6 +161,44 @@ class InputActionsEndToEnd(unittest.TestCase):
             self.assertEqual(sum(step["decision"]["semantic"]["operation"] == "TYPE_TEXT" for step in result["steps"]), 1)
             records.append(result)
         Path('.build/interactions-e2e.json').write_text(json.dumps(records, indent=2))
+
+    def test_agent_window_layout(self):
+        """Drive both placements through Jev, switching processes between the two windows."""
+
+        claude, codex = 'com.anthropic.claudefordesktop', 'com.openai.codex'
+        desktop, ax, _, workspace = input_setup(bundle=claude)
+        ax.kAXValueCGPointType, ax.kAXValueCGSizeType = 1, 2
+        windows = {key: Node(AXRole='AXWindow', AXSize=(500, 400), AXPosition=(80, 80),
+                            AXFullScreen=False, AXMinimized=False) for key in (claude, codex)}
+        for window in windows.values():
+            window.writable.update({'AXSize', 'AXPosition'})
+        ax.application.attrs.update(AXFocusedWindow=windows[claude], AXFocusedUIElement=windows[claude])
+        ax.AXUIElementSetAttributeValue = lambda node, attribute, value: node.attrs.update({attribute: value}) or 0
+        workspace.URLForApplicationWithBundleIdentifier_ = lambda key: key if key in windows else None
+        workspace.localizedName = lambda: 'Claude' if workspace.bundle == claude else 'Codex'
+        workspace.runningApplications = lambda: [
+            SimpleNamespace(localizedName=lambda: 'Claude', bundleIdentifier=lambda: claude, processIdentifier=lambda: 123),
+            SimpleNamespace(localizedName=lambda: 'Codex', bundleIdentifier=lambda: codex, processIdentifier=lambda: 456)]
+
+        def activate(url, configuration, callback):
+            workspace.bundle, workspace.pid = url, 456
+            ax.application.attrs.update(AXFocusedWindow=windows[url], AXFocusedUIElement=windows[url])
+            callback(workspace, None)
+
+        workspace.openApplicationAtURL_configuration_completionHandler_ = activate
+        plan = [('KEYBOARD_ACTION', 'action:tile_left', 'none'), ('FOCUS_APP_FOR_WORKFLOW', codex, 'none'),
+                ('KEYBOARD_ACTION', 'action:tile_right', 'none')]
+        with patch('app.window_layout.visible_frames', return_value=[(0, 25, 1511, 950), (-1500, 0, 1500, 1000)]):
+            result = run_goal('put Claude on the left and Codex on the right', desktop, client=InteractionJev(plan=plan))
+            self.assertEqual(result['outcome'], 'completed', result)
+            self.assertEqual(windows[claude].attrs['AXPosition'], (0, 25))
+            self.assertEqual(windows[claude].attrs['AXSize'], (755, 950))
+            self.assertEqual(windows[codex].attrs['AXPosition'], (755, 25))
+            self.assertEqual(windows[codex].attrs['AXSize'], (756, 950))
+            move = InteractionJev(plan=[('KEYBOARD_ACTION', 'action:other_screen', 'none')])
+            result = run_goal('move this to my other monitor', desktop, client=move)
+            self.assertEqual(result['outcome'], 'completed', result)
+            self.assertEqual(windows[codex].attrs['AXPosition'], (-1128, 25))
 
     def test_select_all_requires_text_and_fresh_focus(self):
         desktop, ax, _, _ = input_setup(value="hello")

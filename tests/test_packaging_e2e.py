@@ -107,7 +107,7 @@ class PackagingEndToEnd(unittest.TestCase):
             with tarfile.open(source) as archive:
                 source_files = archive.getnames()
                 self.assertTrue(any(name.endswith('/requirements.txt') for name in source_files))
-                self.assertFalse(any(part in {'.env', '.build', '.codex', '.git'} or part.endswith('.env') for name in source_files for part in Path(name).parts))
+                self.assertFalse(any(part in {'.env', '.build', '.agents', '.git'} or part.endswith('.env') for name in source_files for part in Path(name).parts))
                 archive.extractall(base / 'source', filter='data')
             source_root, = (base / 'source').iterdir()
             rebuilt = base / 'rebuilt'

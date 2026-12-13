@@ -11,6 +11,7 @@ from time import perf_counter, monotonic, sleep
 from typing import Callable
 
 from .decision import JevCallError, select_action
+from .agent_control import agent_prompt
 from .config import ConfigurationError, load_api_key
 from .models import ActionCandidate, JevDecision
 from .desktop import DesktopError, DesktopState
@@ -40,9 +41,14 @@ class DraftDecision:
     created_at: float
 
 
-def _goal_commands(goal, required):
+def _goal_commands(goal, required, desktop):
     """Keep explicit keyboard commands and any insertion in spoken order."""
 
+    prompt = agent_prompt(goal)
+    desktop.agent_bundle = prompt.bundle if prompt else None
+    desktop.layout_index = 0
+    if prompt:
+        return (['enter'], ['TYPE_TEXT', 'enter'], None) if prompt.send else ([], [], None)
     commands = command_actions(goal)
     ordered = command_actions(goal, with_positions=True)
     masked = re.sub(QUOTES, lambda match: ' ' * len(match.group()), goal)
@@ -95,7 +101,7 @@ def prepare_draft(goal, desktop, submit, *, model, client):
     created_at = monotonic()
     required = required_workflow_operations(goal)
     desktop.named_click = 'PRESS_CONTROL' in required
-    desktop.interaction_commands, ordered, _ = _goal_commands(goal, required)
+    desktop.interaction_commands, ordered, _ = _goal_commands(goal, required, desktop)
     before = desktop.snapshot()
     if required - WEB_OPERATIONS and not before.ax_trusted or before.editor_diagnostics.get('front_app_check') == 'disagreed':
         return None
@@ -178,7 +184,7 @@ def run_goal(
         desktop.named_click = 'PRESS_CONTROL' in required
         workflow = bool(required - {"TYPE_TEXT"})
         limit = 8 if workflow else MAX_STEPS
-        commands, ordered, typing = _goal_commands(goal, required)
+        commands, ordered, typing = _goal_commands(goal, required, desktop)
         desktop.interaction_commands = commands
 
         index = -1
@@ -339,7 +345,7 @@ def run_goal(
                 raise DesktopError('The insertion already verified; it was not repeated.')
             if ordered and action.kind == 'PRESS_CONTROL' and 'PRESS_CONTROL' not in required:
                 raise DesktopError('Explicit keyboard commands must use their grounded command target; no generic press was sent.')
-            if action.kind == 'TYPE_TEXT' and commands:
+            if action.kind == 'TYPE_TEXT' and commands and typing:
                 payload = decision.semantic['payload']
                 tails = [position for position, _ in command_actions(goal, with_positions=True) if position > typing.start()]
                 if tails and payload['end'] > min(tails):
@@ -458,6 +464,8 @@ def run_goal(
                 return report
             if action.kind == "CREATE_NOTE":
                 created_note = observations[-1]
+            if desktop.agent_bundle and action.kind == 'FOCUS_FIELD':
+                prepared_field = next(item for item in observations[-1].text_fields if item.id == action.parameters['element_id'])
             if action.kind == "PRESS_CONTROL":
                 pressed_controls.add(action.parameters["element_id"])
                 if required == {'PRESS_CONTROL'} and re.fullmatch(r'\s*(?:click|tap|press|choose)(?:\s+on)?\s+(?!.*\b(?:and|then)\b).+', goal, re.I):
@@ -474,6 +482,8 @@ def run_goal(
                 inserted_field = next(item for item in observations[-1].text_fields if item.id == action.parameters['element_id'])
             if ordered and action.kind in {'TYPE_TEXT', 'KEYBOARD_ACTION', 'SCROLL'}:
                 command_index += 1
+                if menu.intent.get('mode') == 'layout':
+                    desktop.layout_index = command_index
             if workflow:
                 if required <= verified_operations and command_index == len(ordered) and required != {"PRESS_CONTROL"}:
                     report["outcome"] = "completed"

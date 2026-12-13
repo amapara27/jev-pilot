@@ -2,6 +2,16 @@
 
 ## Everyday voice controls
 
+### Desktop agents and window layout
+
+`agent_control.py` recognizes explicit Claude and Codex prompts. The app, field, insertion and optional Enter each use the existing Jev decision loop. Only the original prompt span is offered for typing. The scanner requests Electron's `AXManualAccessibility` hint and uses the available tree even if the hint is unsupported. Agent editor scans and explicit button scans allow up to 1,536 nodes in two seconds. Named agent buttons require an exact unique label. Chat history and native handles stay local.
+
+An agent prompt requires one recognized message box with an empty baseline before typing. Enter requires approval even with `--yes`. A send rechecks the verified value, caret, process, window and field. A cleared composer is local evidence only. Changed focus or a newline cannot prove submission. No submission is retried. The native matrix uses a local Chrome page in a temporary profile for this contract. It cannot establish compatibility with either production chat app.
+
+`window_layout.py` converts usable AppKit display bounds to Accessibility coordinates. Each placement is a separate KEYBOARD_ACTION with a fresh window identity, frame and destination. A pair uses the primary screen. Moving to another display requires exactly two screens. Both AXSize and AXPosition must be writable and the resulting frame must match exactly. A failed second step leaves earlier effects in place.
+
+### Other controls
+
 `NativeInteractions` offers `delete_last_word` and `new_paragraph` through the existing Jev-selected KEYBOARD_ACTION path. Word deletion computes a local UTF-16 range before a collapsed caret, proves the selected range and unchanged editor value before replacing it, and verifies exact remaining text/caret. Paragraph insertion uses the guarded native text writer. Only a standalone delete-last-word request is exempt from the destructive-goal block.
 
 Explicit click goals enable bounded Safari web-control discovery in `NativeWorkflows`. Links retain validated HTTP destinations locally; only labels and capabilities enter the decision request. Unique named controls are offered to Jev; duplicates, incomplete scans, target/page drift and unsafe destinations refuse dispatch. Navigation, expanded state or concrete editor/document changes verify clicks; focus alone never does. A single named click completes after its first verified effect.
@@ -132,7 +142,7 @@ unverified even if the event was sent.
 
 --auto-approve-basic changes only confidence prompts for app activation, HTTP
 navigation and supported searches. It cannot bypass blocks, fresh identity checks
-or verification. No command asks by name: cut, Enter and tab closure follow the normal confidence rules, and Safari new tab and close tab in Safari, Chrome and Helium (`UNPROMPTED_TABS`) never prompt. A PRESS_CONTROL whose label or link destination matches `COMMITTING_LABEL` always asks, even with --yes; otherwise a PRESS_CONTROL whose label shares a word with the user's click/press/tap/choose phrase (`requested_click`) is allowed, and an unnamed control asks; paste uses the normal confidence threshold. Terminal Y/N approval restores the exact original NSRunningApplication process with a bounded foreground wait, then runtime repeats all window/editor/text/selection checks; approval never transfers to another target. Continuous voice checkpoints after each run and survives
+or verification. Enter in Claude or Codex requires approval. Cut, other Enter commands and tab closure follow normal confidence rules, except that Safari new tab and Safari, Chrome and Helium close tab never prompt. Committing labels and destinations always ask, including agent permission grants. Other named clicks follow the existing requested-click policy. Terminal Y/N approval restores the exact original NSRunningApplication process with a bounded foreground wait, then runtime repeats all window/editor/text/selection checks; approval never transfers to another target. Continuous voice checkpoints after each run and survives
 per-goal failures; queued follow-ups behind a failure are discarded. New utterances
 resume with fresh context. Voice approval polls the terminal's input readiness with a 50 ms bound rather than blocking in input(); spoken stop or capture failure cancels a pending prompt without a keyboard answer. The approval reader checks cancellation before restoration; the runtime checks again immediately after approval returns, before recording rejection or validating/dispatching further actions, and records cancelled rather than rejected. Typed-only approval retains its existing input() path. Spoken stop and Control-C cancel before the next effect;
 capture errors, overload and failed committed prefixes still stop the session.
@@ -309,7 +319,7 @@ approval; existing app/focus/typing keeps 65%.
 
 ## Native text boundary
 
-AX discovery retains a deeply focused editor first, then traverses at most 256
+Outside the agent apps, AX discovery retains a deeply focused editor first, then traverses at most 256
 nodes / 32 editable fields with a two-second scan budget in the focused window.
 Container traversal is depth-first; table/list/outline/browser/collection children
 are deferred behind sibling editor panes. Prefer AXVisibleChildren in collections

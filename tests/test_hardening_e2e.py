@@ -532,6 +532,25 @@ class HardeningContract(unittest.TestCase):
         run_goal("click art", desktop, client=PressFirstControl(plan=[]), approve=lambda _: True)
         self.assertEqual(ax.effects, [])
 
+    def test_agent_named_click(self):
+        """Only the requested button leaves the Mac, and permission grants still ask."""
+
+        for bundle in ('com.openai.codex', 'com.anthropic.claudefordesktop'):
+            desktop, ax = workflow_setup(bundle)
+            buttons = web_page(ax, [('AXButton', name, None) for name in ('Private title', 'Allow', 'Details')])
+            buttons[0].attrs['AXParent'].attrs['AXChildren'] = [Node(AXRole='AXGroup') for _ in range(260)] + buttons
+            asked = []
+            client = PressFirstControl()
+            result = run_goal('click Allow', desktop, client=client, approve=lambda action: asked.append(action) or False)
+            self.assertEqual(result['outcome'], 'rejected', result)
+            self.assertEqual([action.parameters['label'] for action in asked], ['Allow'])
+            self.assertNotIn('Private title', str(client.calls))
+            self.assertNotIn(('press', 'Allow'), ax.effects)
+            ax.AXUIElementPerformAction = lambda node, action: node.attrs.update(AXExpanded=True) or 0
+            result = run_goal('click Details', desktop, client=PressFirstControl())
+            self.assertEqual(result['outcome'], 'completed', result)
+            self.assertTrue(buttons[2].attrs['AXExpanded'])
+
     def test_S5_open_by_name_offers_only_that_file(self):
         with tempfile.TemporaryDirectory() as directory:
             resume, notes = Path(directory) / "resume.txt", Path(directory) / "notes.txt"

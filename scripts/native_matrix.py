@@ -35,6 +35,7 @@ from AppKit import NSRunningApplication, NSScreen, NSWindow, NSWorkspace
 
 import app.decision as decision_module
 
+from app.agent_control import AGENTS
 from app.cli import _confirm_action, _run_voice, _save_report, parse_args
 from app.config import load_api_key
 from app.desktop import DesktopError, MacDesktop
@@ -67,6 +68,9 @@ addEventListener('resize', () => send('resize')); send('load');
 
 # An autofocused form proves generic Enter; a button that swaps an unfocused field is an AX rebuild with no real effect.
 EXTRA = {
+    "/agent": """<textarea autofocus aria-label="Message" onfocus="setTimeout(() => send('ready'), 50)"
+onkeydown="if (event.key === 'Enter') {event.preventDefault();
+send(this.value === 'matrix prompt' ? 'exact' : 'wrong'); this.value = '';}"></textarea>""",
     "/form": """<form action="/submitted"><input name="q" value="matrix" aria-label="Matrix field" autofocus
 onfocus="setTimeout(() => send('focus'), 50)"></form>""",
     "/rebuild": """<input id="field" aria-label="Matrix field" value="same"><button onclick="let old = document.getElementById('field');
@@ -557,7 +561,7 @@ class Case:
 
     name: str
     goal: str
-    scope: str  # the release that shipped it; v0.4 is the "new" phase, everything else is "sanity"
+    scope: str  # release or test group
     expects: str | None  # discovery token: interaction command or finder_<control>
     setup: Callable[[Fixtures], object]
     check: Callable[[Fixtures, object], tuple[bool, object]]
@@ -577,7 +581,7 @@ class Case:
 
     @property
     def phase(self) -> str:
-        return "new" if self.scope in {"v0.4"} else "sanity"
+        return "new" if self.scope in {"v0.4", "v0.5"} else "sanity"
 
     @property
     def negative(self) -> bool:
@@ -620,6 +624,32 @@ def chromium_cases(name: str) -> list[Case]:
 
 
 def cases() -> list[Case]:
+    def agent_setup(fixtures):
+        """Use a local composer in a temporary Chrome profile, never a real chat."""
+
+        browser = fixtures.browser('chrome', tabs=1)
+        browser.baseline = {key: fixtures.web.count('/agent', key) for key in ('ready', 'exact', 'wrong', 'button')}
+        browser.devtools(f'new?{browser.base}/agent', 'PUT')
+        browser.focus()
+        if not wait_for(lambda: ('/agent' in browser.title() and
+                                 fixtures.web.count('/agent', 'ready') > browser.baseline['ready'], None))[0]:
+            raise RuntimeError('The local message box did not gain focus.')
+        return browser
+
+    def agent_check(fixtures, browser, expected):
+        counts = {key: fixtures.web.count('/agent', key) - browser.baseline[key] for key in ('exact', 'wrong', 'button')}
+        return counts == {key: int(key == expected) for key in counts}, counts
+
+    def tile_setup(fixtures):
+        """Start the disposable document away from its expected left-half position."""
+
+        fixtures.textedit(SAMPLE)
+        osa('tell application "TextEdit" to set bounds of front window to {120, 120, 720, 550}')
+        screen = NSScreen.screens()[0]
+        (x, y), (width, height) = screen.visibleFrame()
+        top = screen.frame().size.height - y - height
+        return [int(value) for value in (x, top, x + width // 2, top + height)]
+
     def same(value, expected):
         return value == expected, value
 
@@ -839,6 +869,12 @@ def cases() -> list[Case]:
         Case("youtube_first", "in YouTube, search for jev matrix check", "v0.4", None, lambda f: f.safari(),
              lambda f, _: ("youtube.com/results" in (url := f.safari_tab()["url"]) and "jev+matrix+check" in url, url)),
         *(case for name in Chromium.APPS for case in chromium_cases(name)),
+        Case("agent_prompt", "ask Codex to matrix prompt", "v0.5", "enter", agent_setup,
+             lambda f, browser: agent_check(f, browser, 'exact'), chromium=True),
+        Case("agent_button", "click Matrix Details", "v0.5", None, agent_setup,
+             lambda f, browser: agent_check(f, browser, 'button'), chromium=True),
+        Case("tile_left", "put this window on the left", "v0.5", "tile_left", tile_setup,
+             lambda f, expected: same([int(v) for v in osa('tell application "TextEdit" to get bounds of front window').split(',')], expected)),
     ]
 
 
@@ -885,6 +921,9 @@ class RecordingDesktop(MacDesktop):
     def execute(self, action):
         """Identify rechecks inside the real native executor."""
 
+        if self.only_pid is not None and (action.kind not in {'FOCUS_FIELD', 'TYPE_TEXT', 'KEYBOARD_ACTION', 'PRESS_CONTROL'}
+                                          or front_pid() != self.only_pid):
+            raise DesktopError('The fixture cannot activate or dispatch outside its disposable browser.')
         self.dispatching = True
         try:
             super().execute(action)
@@ -1023,6 +1062,9 @@ def stage(case: Case, offered: set[str], report: dict, oracle: bool, *, drift_ap
                 and "caret changed" in report.get("reason", "")):
             return "pass"
         return "drift_not_proven"
+    if case.name == 'agent_prompt' and oracle and not any(
+            item['kind'] == 'KEYBOARD_ACTION' and item['mandatory'] and item['granted'] for item in approvals):
+        return "agent_approval_missing"
     if oracle and report.get("verified"):
         return "pass"
     if oracle:
@@ -1146,7 +1188,7 @@ def grant(action, approvals: list) -> bool:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--only", help="Comma-separated case names, scopes (v0.1, v0.2, v0.3, v0.4, latency) or phases (sanity, new).")
+    parser.add_argument("--only", help="Comma-separated case names, scopes (v0.1, v0.2, v0.3, v0.4, v0.5, latency) or phases (sanity, new).")
     parser.add_argument("--repeat", type=int, default=1, help="Runs per case, to expose flaky commands.")
     voice_modes = parser.add_mutually_exclusive_group()
     voice_modes.add_argument("--voice", action="store_true", help="Use file transcription for comparison to earlier runs.")
@@ -1196,6 +1238,7 @@ def main(argv=None) -> int:
                 row = {"case": case.name, "phase": case.phase, "scope": case.scope, "attempt": attempt, "goal": case.goal}
                 RecordingClient.reset(case.goal, secrets)
                 started = perf_counter()
+                codex_bundle = AGENTS['codex']
                 try:
                     baseline = case.setup(fixtures)
                     goal = case.goal
@@ -1206,6 +1249,9 @@ def main(argv=None) -> int:
                     desktop.drift_at, desktop.drift_applied = case.drift_at, False
                     desktop.drift_error = None
                     desktop.only_pid = baseline.pid if case.chromium else None
+                    if case.name in {'agent_prompt', 'agent_button'}:
+                        # Only this fixture PID may receive effects. Restore normal routing even on interruption.
+                        AGENTS['codex'] = 'com.google.Chrome'
                     desktop.drift_hook = fixtures.move_fixture_caret if case.drift_at else None
 
                     panel = {}
@@ -1261,6 +1307,7 @@ def main(argv=None) -> int:
                 except Exception as error:
                     row.update(stage="harness_error", reason=f"{type(error).__name__}: {error}")
                 finally:
+                    AGENTS['codex'] = codex_bundle
                     if case.cleanup:
                         try:
                             case.cleanup(fixtures)

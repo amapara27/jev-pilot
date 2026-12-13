@@ -9,6 +9,8 @@ from time import monotonic
 from AppKit import NSPasteboard, NSPasteboardTypeString
 from Quartz import kCGEventFlagMaskShift
 
+from .agent_control import AGENTS, agent_prompt
+from .window_layout import LAYOUT_COMMANDS, destination, layout_steps
 from .text_input import MAX_VALUE_CHARACTERS, TextInputError, expected_insertion, native_true, utf16_length
 
 
@@ -27,7 +29,8 @@ MENU_LABELS = {
 }
 TEXT_COMMANDS = {'select_all', 'copy', 'cut', 'paste', 'undo', 'redo', 'enter', 'delete_last_word', 'new_paragraph'}
 BROWSER_COMMANDS = set(MENU_LABELS) - TEXT_COMMANDS - {'find'}
-WINDOW_COMMANDS = {'minimize': 'AXMinimized', 'maximize': 'AXFullScreen'}
+WINDOW_ATTRIBUTES = {'minimize': 'AXMinimized', 'maximize': 'AXFullScreen'}
+WINDOW_COMMANDS = WINDOW_ATTRIBUTES.keys() | LAYOUT_COMMANDS
 MENU_BRANCHES = {'file': {'new_tab', 'close_tab', 'address_bar', 'reopen_tab'},
                  'edit': TEXT_COMMANDS | {'find'},
                  'view': {'zoom_in', 'zoom_out', 'reset_zoom', 'reload'},
@@ -65,6 +68,12 @@ QUOTES = r'"(?:\\.|[^"\\])*"|“[^”]*”|(?<!\w)\x27[^\x27]*\x27(?!\w)'
 def command_actions(goal, *, with_positions=False):
     """Find explicit ordered commands, shielding quotes and dictated/search text."""
 
+    prompt = agent_prompt(goal)
+    if prompt:
+        return ([(prompt.end, 'enter')] if with_positions else ['enter']) if prompt.send else []
+    placements = layout_steps(goal)
+    if placements:
+        return [(goal.casefold().index(name), command) if with_positions else command for name, command in placements]
     masked = re.sub(QUOTES, lambda m: ' ' * len(m.group()), goal)
     literal = re.search(r'\b(?:type|write|dictate|insert|google|search|find(?!\s+(?:on|in)\s+(?:this|the)\s+page)|locate)\s+', masked, re.I)
     if literal:
@@ -138,14 +147,15 @@ class InteractionTarget:
     samples: tuple = field(default=(), compare=False, repr=False)
     window_attribute: str = ''
     window_value: bool | None = None
+    frame: tuple | None = None
+    destination: tuple | None = None
 
     def provider_target(self):
         """Expose command capabilities without native handles or document values."""
 
         return {'scope': 'interaction', 'command': self.command, 'bundle_identifier': self.bundle,
                 'process_identifier': self.pid, 'label': self.menu_label or self.area_label or self.command.replace('_', ' '),
-                # v0.4: no command is risky by name; low confidence still asks and Terminal input is still denied.
-                'field_id': self.field_id, 'requires_confirmation': False}
+                'field_id': self.field_id, 'requires_confirmation': self.command == 'enter' and self.bundle in AGENTS.values()}
 
 
 class NativeInteractions:
@@ -248,7 +258,7 @@ class NativeInteractions:
                            for child in list(children)[:max(0, 256 - len(queue) - len(deferred))]]
                 if role == 'AXWebArea':
                     deferred.extend(pending)
-                elif not commands or set(commands) - WINDOW_COMMANDS.keys():
+                elif not commands or set(commands) - WINDOW_COMMANDS:
                     queue.extendleft(reversed(pending))
             if len(visited) == 128 and not any(text.equal(window, old) for old in visited):
                 queue.appendleft((window, False, None))
@@ -271,11 +281,20 @@ class NativeInteractions:
 
         terminal = state.active.bundle_id in {'com.apple.Terminal', 'com.googlecode.iterm2'}
         self.diagnostics['window_control_checks'] = []
-        for command, attribute in WINDOW_COMMANDS.items():
+        for command, attribute in WINDOW_ATTRIBUTES.items():
             value, check = self.window_control(window, attribute)
             self.diagnostics['window_control_checks'].append({'command': command, **check})
             if value is not None:
                 add(command, window, window_attribute=attribute, window_value=value)
+        if (set(commands) & LAYOUT_COMMANDS and text.read(window, 'AXFullScreen') in (False, 0)
+                and text.read(window, 'AXMinimized') in (False, 0)
+                and text.settable(window, 'AXSize') and text.settable(window, 'AXPosition')):
+            frame = self.window_frame(window)
+            if frame:
+                for command in set(commands) & LAYOUT_COMMANDS:
+                    target = destination(frame, command, paired=len(commands) == 2)
+                    if target:
+                        add(command, window, frame=frame, destination=target)
         if editor and not terminal:
             if editor.value and text.settable(editor.element, 'AXSelectedTextRange'):
                 add('select_all', editor.element)
@@ -389,6 +408,14 @@ class NativeInteractions:
         self.previous = tuple(candidates)
         return self.previous
 
+    def window_frame(self, window):
+        """Read native window bounds in display points."""
+
+        ax = self.text.ax
+        position = self.geometry(window, 'AXPosition', ax.kAXValueCGPointType)
+        size = self.geometry(window, 'AXSize', ax.kAXValueCGSizeType)
+        return position + size if position and size and min(size) > 0 else None
+
     def window_control(self, window, attribute):
         """Read a writable boolean window capability for discovery and dispatch."""
 
@@ -454,6 +481,18 @@ class NativeInteractions:
     def execute(self, target, guard):
         """Dispatch one selection/menu command or paired key/wheel event, without retries."""
 
+        if target.destination:
+            ax = self.text.ax
+            sent = False
+            for attribute, kind, pair in [('AXSize', ax.kAXValueCGSizeType, target.destination[2:]),
+                                          ('AXPosition', ax.kAXValueCGPointType, target.destination[:2])]:
+                value = ax.AXValueCreate(kind, pair)
+                if value is None or not guard():
+                    raise TextInputError('Window layout interrupted. Check the current size and position.', effect_sent=sent)
+                if ax.AXUIElementSetAttributeValue(target.window, attribute, value):
+                    raise TextInputError('Window placement failed. It was not retried.', effect_sent=True)
+                sent = True
+            return
         if target.window_attribute:
             if not guard():
                 raise TextInputError('The foreground window changed before the window action.')
@@ -540,6 +579,10 @@ class NativeInteractions:
                         and (target.command == 'minimize' or state.active == before.active))
         if state.active != before.active:
             return False
+        if target.destination:
+            window = self.text.read(self.text.application(target.pid), 'AXFocusedWindow')
+            return bool(window is not None and self.text.equal(window, target.window)
+                        and self.window_frame(window) == target.destination)
         if target.command.startswith('scroll_'):
             application = self.text.application(target.pid)
             if not self.text.equal(self.text.read(application, 'AXFocusedWindow'), target.window):
@@ -559,6 +602,8 @@ class NativeInteractions:
         original = target.editor
         current = next((item for item in state.text_fields if original and item.id == original.id), None)
         same = current and self.text.same_target(original, current, typing=False) and current.focused
+        if target.command == 'enter' and target.bundle in AGENTS.values():
+            return bool(same and original.value and current.value == '' and current.selection == (0, 0))
         if target.command in {'delete_last_word', 'new_paragraph'}:
             selection = last_word_range(original) if target.command == 'delete_last_word' else original.selection
             inserted = '' if target.command == 'delete_last_word' else '\n\n'

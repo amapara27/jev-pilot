@@ -8,6 +8,7 @@ from urllib.parse import unquote, urlparse
 
 from Foundation import NSURL
 
+from .agent_control import AGENT_NODE_LIMIT, AGENTS
 from .text_input import TextInputError, native_true, COLLECTION_ROLES
 from .web_navigation import normalize_web_url
 
@@ -105,9 +106,11 @@ class NativeWorkflows:
         deferred = deque()
         visited, found, selected_notes = [], [], []
         truncated = False
-        deadline = monotonic() + 1
+        agent_click = web_controls and bundle in AGENTS.values()
+        limit = AGENT_NODE_LIMIT if agent_click else 256
+        deadline = monotonic() + (2 if agent_click else 1)
         text.scan_deadline = deadline
-        while (queue or deferred) and len(visited) < 256 and monotonic() < deadline:
+        while (queue or deferred) and len(visited) < limit and monotonic() < deadline:
             if not queue:
                 queue, deferred = deferred, deque()
             node, in_web = queue.popleft()
@@ -118,12 +121,12 @@ class NativeWorkflows:
                 continue
             role = text.read(node, "AXRole")
             in_web = in_web or role == 'AXWebArea'
-            if in_web and not (web_controls and bundle == 'com.apple.Safari'):
+            if in_web and not (agent_click or web_controls and bundle == 'com.apple.Safari'):
                 continue
-            if in_web and native_true(text.read(node, 'AXHidden')):
+            if web_controls and native_true(text.read(node, 'AXHidden')):
                 continue
             label = next((str(value) for value in (text.read(node, "AXTitle"), text.read(node, "AXDescription")) if isinstance(value, str) and value), "")[:240]
-            if in_web and role == 'AXLink' and not label:
+            if in_web and not agent_click and role == 'AXLink' and not label:
                 # WebKit often puts a link's accessible name in one static-text child.
                 children = text.read(node, 'AXChildren') or ()
                 labels = [text.read(child, 'AXValue') for child in list(children)[:8]
@@ -147,7 +150,7 @@ class NativeWorkflows:
                 # titles, and a full menu tree floods Jev's request (152 TextEdit items).
                 if role == "AXButton" and label and not text.read(node, "AXURL") and not text.read(node, "AXFilename"):
                     kind = "control"
-                if in_web and role in {'AXLink', 'AXButton'} and label:
+                if in_web and not agent_click and role in {'AXLink', 'AXButton'} and label:
                     raw_url = text.read(node, 'AXURL')
                     raw_url = raw_url.absoluteString() if hasattr(raw_url, 'absoluteString') else raw_url
                     url = normalize_web_url(raw_url) if raw_url else None
@@ -211,8 +214,9 @@ class NativeWorkflows:
             children = text.read(node, "AXVisibleChildren") if role in COLLECTION_ROLES or role == "AXScrollArea" else None
             if children is None:
                 children = text.read(node, "AXChildren")
-            truncated |= len(children or ()) > max(0, 256 - len(queue) - len(deferred))
-            pending = [(child, in_web) for child in list(children or ())[:max(0, 256 - len(queue) - len(deferred))]]
+            capacity = max(0, limit - len(queue) - len(deferred))
+            truncated |= len(children or ()) > capacity
+            pending = [(child, in_web) for child in list(children or ())[:capacity]]
             if role in COLLECTION_ROLES:
                 # Finder's sidebar comes first in the tree and would spend the scan budget before any file.
                 # ponytail: about ten files fit in the 256-node budget; scan name cells only if that's too few.

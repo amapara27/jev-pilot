@@ -5,6 +5,7 @@ from __future__ import annotations
 from time import monotonic, sleep
 
 from .models import ActionCandidate
+from .agent_control import AGENTS, message_field
 from .text_input import expected_insertion, utf16_length
 from .web_navigation import WEB_OPERATIONS, web_url_matches
 
@@ -71,7 +72,8 @@ def verify_action(desktop: object, action: ActionCandidate, before: object, time
         if action.kind in {'KEYBOARD_ACTION', 'SCROLL'}:
             target = next(item for item in before.interaction_targets if item.id == action.parameters['element_id'])
             if desktop.interactions.verified(target, before, state):
-                details['reason'] = 'native_command_effect_observed'
+                details['reason'] = ('agent_composer_cleared' if target.command == 'enter' and target.bundle in AGENTS.values()
+                                     else 'native_command_effect_observed')
                 return True
         if action.kind == "OPEN_ITEM" and state.document_url == action.parameters["url"]:
             details["reason"] = "destination_document_observed"
@@ -81,7 +83,12 @@ def verify_action(desktop: object, action: ActionCandidate, before: object, time
                 menu_ready = action.parameters.get('continue_workflow') and any(
                     item.kind == 'find' or item.kind == 'control' and item.role == 'AXMenuItem' for item in state.workflow_targets)
                 # Finder's Find menu and TextEdit's New menu work without an existing window.
-                if state.focused_window_available or menu_ready or not (action.parameters.get("continue_typing") or action.parameters.get("continue_workflow")):
+                if getattr(desktop, 'agent_bundle', None) == expected_bundle:
+                    if message_field(state.text_fields, desktop.text) and not state.editor_diagnostics.get('scan_limit_reached'):
+                        details["reason"] = "agent_message_box_ready"
+                        return True
+                    details["reason"] = "agent_message_box_unavailable"
+                elif state.focused_window_available or menu_ready or not (action.parameters.get("continue_typing") or action.parameters.get("continue_workflow")):
                     details["reason"] = "app_ready"
                     return True
             elif action.kind == "CREATE_NOTE":

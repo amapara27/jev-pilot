@@ -7,6 +7,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 from .models import ActionCandidate
+from .agent_control import AGENTS
 from .web_navigation import WEB_OPERATIONS, normalize_web_url
 from .interactions import WINDOW_COMMANDS
 
@@ -62,11 +63,17 @@ def blocked_goal(goal: str) -> bool:
 def requires_confirmation(action: ActionCandidate) -> bool:
     """Keep risky interactions and unfamiliar controls interactive even with --yes."""
 
+    if (action.kind == 'KEYBOARD_ACTION' and action.parameters.get('command') == 'enter'
+            and action.parameters.get('bundle_identifier') in AGENTS.values()):
+        return True
     if action.parameters.get('requires_confirmation'):
         return True
     if action.kind != 'PRESS_CONTROL':
         return False
     label = action.parameters.get('label', '')
+    if action.parameters.get('bundle_identifier') in AGENTS.values() and re.search(
+            r'\b(?:approve|yes|run|execute|apply|continue|trust|permit|enable)\b', label, re.I):
+        return True
     if COMMITTING_LABEL.search(label) or COMMITTING_LABEL.search(_url_words(action.parameters.get('url'))):
         return True
     if action.parameters.get('requested_click'):
@@ -95,7 +102,7 @@ def disposition(action: ActionCandidate, confidence: float, *, auto_approve_basi
     if action.kind == "PRESS_CONTROL":
         label = action.parameters.get("label", "")
         if (blocked_goal(label) or blocked_goal(_url_words(action.parameters.get("url")))
-                or action.parameters.get("bundle_identifier") == "com.apple.Terminal"):
+                or action.parameters.get("bundle_identifier") in {"com.apple.Terminal", "com.googlecode.iterm2"}):
             return "deny"
         if requires_confirmation(action):
             return "confirm"

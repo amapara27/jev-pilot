@@ -13,6 +13,8 @@ from AppKit import NSAttributedString
 from CoreFoundation import CFEqual
 import Quartz
 
+from .agent_control import AGENT_NODE_LIMIT, AGENTS
+
 
 MAX_VALUE_CHARACTERS = 65_536
 MAX_NODES = 256
@@ -336,13 +338,17 @@ class NativeText:
         if focused is not None and self.read(focused, "AXRole") in TEXT_ROLES:
             queue.appendleft(focused)
         visited, fields = [], []
-        while (queue or deferred) and len(visited) < MAX_NODES and len(fields) < MAX_FIELDS and monotonic() < self.scan_deadline:
+        # Electron sidebars can put the message box beyond the ordinary 256-node limit.
+        limit = AGENT_NODE_LIMIT if bundle_id in AGENTS.values() else MAX_NODES
+        while (queue or deferred) and len(visited) < limit and len(fields) < MAX_FIELDS and monotonic() < self.scan_deadline:
             element = (queue or deferred).popleft()
             if element is None or any(self.equal(element, old) for old in visited):
                 continue
             visited.append(element)
             if not self.safe_ancestry(element):
                 self.diagnostics["protected_or_unreadable_nodes"] += 1
+                continue
+            if bundle_id in AGENTS.values() and native_true(self.read(element, 'AXHidden')):
                 continue
             item = self.inspect(element, pid, bundle_id, window, focused)
             if item:
@@ -359,7 +365,7 @@ class NativeText:
                 children = self.read(element, "AXChildren")
             if children is not None and not isinstance(children, str):
                 destination = deferred if role in COLLECTION_ROLES else queue
-                capacity = MAX_NODES - len(destination)
+                capacity = limit - len(destination)
                 pending = children[:capacity]
                 self.diagnostics["queued_nodes_dropped"] += max(0, len(children) - capacity)
                 if role in COLLECTION_ROLES:
