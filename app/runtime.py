@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor, wait
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from threading import Event
 import re
 import sys
@@ -11,6 +11,7 @@ from time import perf_counter, monotonic, sleep
 from typing import Callable
 
 from .decision import JevCallError, select_action
+from .commands import FIELD, TITLE, NUMBER, RESULT, SELECT_FILE, LOCAL, LEARN, SELECTIONS, text_edit, vocabulary
 from .agent_control import agent_prompt
 from .config import ConfigurationError, load_api_key
 from .models import ActionCandidate, JevDecision
@@ -19,7 +20,8 @@ from .safety import blocked_goal, disposition
 from .verification import verify_action, editor_readiness, note_body, same_created_note
 from .semantics import SemanticError, SemanticMenu, PREPARATION_OPERATIONS, required_workflow_operations
 from .text_input import TextInputError
-from .web_navigation import WEB_OPERATIONS
+from .targeting import local_help, selected_text, clear_numbers, display_numbers
+from .web_navigation import SITE_NAMES, WEB_OPERATIONS, search_url
 from .interactions import QUOTES, command_actions, action_operation
 
 
@@ -47,8 +49,18 @@ def _goal_commands(goal, required, desktop):
     prompt = agent_prompt(goal)
     desktop.agent_bundle = prompt.bundle if prompt else None
     desktop.layout_index = 0
+    if hasattr(desktop, 'interactions'):
+        desktop.interactions.edit = text_edit(goal)
+    desktop.title_request = TITLE.fullmatch(goal)
+    desktop.result_request = RESULT.fullmatch(goal)
+    desktop.number_request = NUMBER.fullmatch(goal)
+    desktop.field_request = FIELD.fullmatch(goal)
+    desktop.named_click |= goal.casefold().rstrip('.!?') in LOCAL or bool(desktop.number_request)
+    desktop.numbering = goal.casefold().rstrip('.!?') == 'show numbers' or bool(desktop.number_request)
     if prompt:
         return (['enter'], ['TYPE_TEXT', 'enter'], None) if prompt.send else ([], [], None)
+    if SELECT_FILE.fullmatch(goal):
+        return [], [], None
     commands = command_actions(goal)
     ordered = command_actions(goal, with_positions=True)
     masked = re.sub(QUOTES, lambda match: ' ' * len(match.group()), goal)
@@ -93,10 +105,50 @@ def _select(goal, state, menu, model, client):
         raise
 
 
+def spoken_goal(goal, desktop):
+    """Recover unambiguous command words and keep recognized payloads literal."""
+
+    if blocked_goal(goal):
+        return goal
+    # ASR sometimes joins an explicit verb to an app or search destination.
+    joined = re.fullmatch(r'(open)([^\s].*?)[.!?]?', goal, re.I)
+    if joined:
+        spaced = f'{joined[1]} {joined[2]}'
+        name = vocabulary(spaced).split(maxsplit=1)[1]
+        aliases = desktop.application_aliases()
+        if name.casefold() not in aliases or goal.casefold().rstrip('.!?') in aliases:
+            return None
+        goal = spaced
+    if (re.search(r'\b(?:in|into)\s+(?:the\s+)?.+\s+(?:field|box)[.!?]?$', goal, re.I)
+            and not FIELD.fullmatch(goal) and not required_workflow_operations(goal)):
+        # A broken field command must not reach unrelated app controls.
+        return None
+    goal = re.sub(rf'^(search)(?=(?:finder|{SITE_NAMES})\s+for\s+)', r'\1 ', goal, flags=re.I)
+    separator = re.search(r'\b(?:window|conversation|chat)\s+(and)\s+', goal, re.I)
+    if separator:
+        candidate = goal[:separator.start(1)] + 'in' + goal[separator.end(1):]
+        named = TITLE.fullmatch(vocabulary(candidate))
+        if named and named[3].casefold() in desktop.application_aliases():
+            goal = candidate
+    # A single ASR sentence period is outside a quoted term or replacement.
+    # Dictation and agent prompts preserve their text, including punctuation.
+    if goal.endswith('.') and not goal.endswith('..'):
+        operations = required_workflow_operations(goal)
+        if operations in ({'SEARCH'}, {'SEARCH_WEB'}) or re.fullmatch(r'replace .+ with .+', goal, re.I):
+            goal = goal[:-1]
+    if re.fullmatch(r'[\w’\-]+[.!?]*', goal) and not command_actions(goal):
+        # An isolated misheard word must not open or focus an unrelated app.
+        return None
+    return goal
+
+
 def prepare_draft(goal, desktop, submit, *, model, client):
     """Observe on the caller's AppKit thread and submit only the provider work."""
 
-    if not goal.strip() or blocked_goal(goal):
+    key = goal.strip().casefold().rstrip('.!?')
+    if (not goal.strip() or blocked_goal(goal) or key in LOCAL or key in SELECTIONS or LEARN.fullmatch(goal)
+            or vocabulary(goal) != goal or 'what can i say here'.startswith(key)
+            or getattr(desktop, 'numbers', None) or re.match(r'(?i)(?:click|choose|press|tap|learn)\b', goal)):
         return None
     created_at = monotonic()
     required = required_workflow_operations(goal)
@@ -107,6 +159,16 @@ def prepare_draft(goal, desktop, submit, *, model, client):
         return None
     menu, state = _decision_inputs(before, desktop.semantic_menu(goal, before), required, required, ordered or None)
     return DraftDecision(goal, before, menu, submit(_select, goal, state, menu, model, client), created_at)
+
+
+def goal_report(goal):
+    """Start the same run report for text, voice, and speech rejected before dispatch."""
+
+    return {
+        "schema_version": 3, "goal": goal, "outcome": "failed", "python_executable": sys.executable,
+        "effect_sent": False, "verified": False,
+        "completion_scope": "selected_action", "timings_ms": {}, "steps": [],
+    }
 
 
 def run_goal(
@@ -129,11 +191,7 @@ def run_goal(
 ) -> dict[str, object]:
     """Let Jev select each prerequisite; never repeat a sent or uncertain insertion."""
 
-    report = {
-        "schema_version": 3, "goal": goal, "outcome": "failed", "python_executable": sys.executable,
-        "effect_sent": False, "verified": False,
-        "completion_scope": "selected_action", "timings_ms": {}, "steps": [],
-    }
+    report = goal_report(goal)
     started = stage = perf_counter()
     pending_payload_id = None
     created_note = None
@@ -173,13 +231,79 @@ def run_goal(
             if idle_end is not None:
                 idle_end()
 
+    sharing = None
+    consume_numbers = False
+    desktop.local_prompt = None
     try:
         if not goal.strip():
             raise DesktopError("Enter a nonempty text goal.")
+        if cancellation_requested():
+            return report
+        goal = vocabulary(goal)
+        key = goal.strip().casefold().rstrip('.!?')
         if blocked_goal(goal):
             report["outcome"] = "blocked"
             report["reason"] = "This request is outside the local safety boundary."
             return report
+        field = FIELD.fullmatch(goal)
+        consume_numbers = bool(NUMBER.fullmatch(goal) or field and field['number'])
+        if not consume_numbers and getattr(desktop, 'numbers', None):
+            clear_numbers(desktop)
+        if key in LOCAL or LEARN.fullmatch(goal):
+            if allowed_operations is not None:
+                raise DesktopError('Local commands require a complete utterance.')
+            if dry_run:
+                report.update(outcome='dry_run')
+                return report
+            if LEARN.fullmatch(goal):
+                try:
+                    vocabulary(goal, save=True)
+                except ValueError as error:
+                    raise DesktopError(str(error)) from error
+                message = 'Saved pronunciation on this Mac.'
+            elif key == 'hide numbers':
+                message = 'Numbers hidden.'
+            else:
+                desktop.named_click = True
+                desktop.interaction_commands, _, _ = _goal_commands(goal, set(), desktop)
+                state = desktop.snapshot()
+                if key == 'show numbers':
+                    if not state.ax_trusted or state.editor_diagnostics.get('front_app_check') == 'disagreed':
+                        raise DesktopError('Focus an accessible window first.')
+                    items = [item for item in state.workflow_targets if item.kind == 'control']
+                    message = display_numbers(desktop, state, items + list(state.text_fields), overlay=True)
+                else:
+                    message = local_help(desktop, state)
+            report.update(outcome='completed', completion_scope='local', verified=True, reason=message)
+            return report
+        if key in SELECTIONS:
+            destination, goal = SELECTIONS[key]
+            draft = None
+            if allowed_operations is not None:
+                raise DesktopError('Selection sharing requires a complete utterance.')
+            source, window, node, value = selected_text(desktop)
+            if blocked_goal(value):
+                raise DesktopError('The selection is outside the local safety boundary.')
+            if dry_run:
+                report.update(outcome='dry_run')
+                return report
+            consent = ActionCandidate('share_selection', 'SHARE_SELECTION', {'requires_confirmation': True},
+                                      f'Share {len(value)} selected characters from {source.name} with {destination}?')
+            if cancellation_requested():
+                return report
+            granted = approve(consent)
+            if cancellation_requested():
+                return report
+            if not granted:
+                report.update(outcome='rejected')
+                return report
+            active, current_window, current, content = selected_text(desktop)
+            if (active != source or not desktop.text.equal(window, current_window)
+                    or not desktop.text.equal(node, current) or value != content):
+                raise DesktopError('The selection changed during approval.')
+            sharing = destination
+            if destination in {'Claude', 'Codex'}:
+                desktop.local_prompt = 'Explain this selection:\n' + value
         required = required_workflow_operations(goal)
         desktop.named_click = 'PRESS_CONTROL' in required
         workflow = bool(required - {"TYPE_TEXT"})
@@ -295,6 +419,19 @@ def run_goal(
                     return report  # the late answer is discarded; the worker finishes it unseen
                 decision = pending.result()
             action = decision.selected_candidate
+            # Substitute only at the native boundary. Keep private text out of Jev and saved decisions.
+            if action and sharing:
+                if action.kind == 'TYPE_TEXT':
+                    if action.parameters['bundle_identifier'] != (desktop.agent_bundle or 'com.apple.Notes'):
+                        raise DesktopError('The approved selection destination changed.')
+                    action = replace(action, parameters={**action.parameters, 'text': desktop.local_prompt or value})
+                elif action.kind == 'SEARCH_WEB':
+                    if sharing != 'Google' or decision.semantic['target'].get('site') != 'google':
+                        raise DesktopError('The approved search destination changed.')
+                    url = search_url('google', value)
+                    if not url:
+                        raise DesktopError('Select a single line for a Google search.')
+                    action = replace(action, parameters={**action.parameters, 'url': url})
             report["decision"] = decision.to_dict()
             step = {"index": index + 1, "decision": decision.to_dict(), "effect_sent": False, "verified": False}
             report["steps"].append(step)
@@ -464,10 +601,13 @@ def run_goal(
                 return report
             if action.kind == "CREATE_NOTE":
                 created_note = observations[-1]
-            if desktop.agent_bundle and action.kind == 'FOCUS_FIELD':
+            if (desktop.agent_bundle or desktop.field_request) and action.kind == 'FOCUS_FIELD':
                 prepared_field = next(item for item in observations[-1].text_fields if item.id == action.parameters['element_id'])
             if action.kind == "PRESS_CONTROL":
                 pressed_controls.add(action.parameters["element_id"])
+                if menu.intent.get('mode') == 'target':
+                    report.update(outcome='completed', completion_scope='single_control')
+                    return report
                 if required == {'PRESS_CONTROL'} and re.fullmatch(r'\s*(?:click|tap|press|choose)(?:\s+on)?\s+(?!.*\b(?:and|then)\b).+', goal, re.I):
                     report.update(outcome='completed', completion_scope='single_control')
                     return report
@@ -518,5 +658,8 @@ def run_goal(
     except Exception as error:
         report["reason"] = f"Native or provider integration failed ({type(error).__name__})."
     finally:
+        desktop.local_prompt = None
+        if consume_numbers:
+            clear_numbers(desktop)
         report["timings_ms"]["total"] = round((perf_counter() - started) * 1_000)
     return report

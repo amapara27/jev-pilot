@@ -6,7 +6,7 @@
 
 `agent_control.py` recognizes explicit Claude and Codex prompts. The app, field, insertion and optional Enter each use the existing Jev decision loop. Only the original prompt span is offered for typing. The scanner requests Electron's `AXManualAccessibility` hint and uses the available tree even if the hint is unsupported. Agent editor scans and explicit button scans allow up to 1,536 nodes in two seconds. Named agent buttons require an exact unique label. Chat history and native handles stay local.
 
-An agent prompt requires one recognized message box with an empty baseline before typing. Enter requires approval even with `--yes`. A send rechecks the verified value, caret, process, window and field. A cleared composer is local evidence only. Changed focus or a newline cannot prove submission. No submission is retried. The native matrix uses a local Chrome page in a temporary profile for this contract. It cannot establish compatibility with either production chat app.
+An agent prompt requires one recognized message box with an empty baseline before typing. Enter requires approval even with `--yes`. A send rechecks the verified value, caret, process, window and field. A cleared composer is local evidence only. Changed focus or a newline cannot prove submission. No submission is retried. The matrix exercises installed Claude and Codex separately with supervised chats. A browser fixture or window placement cannot establish agent compatibility.
 
 `window_layout.py` converts usable AppKit display bounds to Accessibility coordinates. Each placement is a separate KEYBOARD_ACTION with a fresh window identity, frame and destination. A pair uses the primary screen. Moving to another display requires exactly two screens. Both AXSize and AXPosition must be writable and the resulting frame must match exactly. A failed second step leaves earlier effects in place.
 
@@ -16,7 +16,7 @@ An agent prompt requires one recognized message box with an empty baseline befor
 
 Explicit click goals enable bounded Safari web-control discovery in `NativeWorkflows`. Links retain validated HTTP destinations locally; only labels and capabilities enter the decision request. Unique named controls are offered to Jev; duplicates, incomplete scans, target/page drift and unsafe destinations refuse dispatch. Navigation, expanded state or concrete editor/document changes verify clicks; focus alone never does. A single named click completes after its first verified effect.
 
-Voice capture bounds idle preroll and finalizes voiced input even if the decoder emits no partial text before capture ends. `VoiceStatus` coalesces decoder-thread updates into a nonactivating AppKit panel rendered on the main thread. Approval and active-action states take precedence over incoming partials. `--no-status` disables the panel. Native matrix cases cover editing, named clicks and duplicate refusal; recorded-audio checks support file/live/simulated-PTT comparison without desktop effects.
+Voice capture bounds idle preroll and finalizes voiced input even if the decoder emits no partial text before capture ends. `VoiceStatus` coalesces decoder-thread updates into a nonactivating AppKit panel rendered on the main thread. Approval and active-action states take precedence over incoming partials. `--no-status` disables the panel. Functional tests start with the committed transcript after speech recognition.
 
 The active runtime is `jvpilot` (also `python -m app`): typed goals or continuous local Nemotron
 speech, one factorized Jev request per step, bounded typing preparation, native
@@ -71,19 +71,9 @@ creating it. API-key precedence is environment, source-checkout `.env`, then use
 `pyproject.toml` exists; neither an installed site-packages `.env` nor an arbitrary
 current-directory `.env` is loaded. No key is copied into reports or package metadata.
 Default text/voice reports use `Reports/python-cli-last.json` under user data;
-explicit `--report` paths and atomic writes are unchanged. Native acceptance scripts
-keep their explicit repository-local artifacts. Packaging E2E builds source/wheel,
-rebuilds from source, checks archive contents/metadata, installs without dependencies
-into a temporary target and invokes both CLI entry paths outside the checkout.
-It reuses conda dependencies and does not prove a clean uv install or native access.
+explicit `--report` paths and atomic writes are unchanged. The transcript matrix writes separate repository-local checkpoints.
 
-`.github/workflows/ci.yml` runs on pushes and pull requests to `main`, or manually,
-using an Apple Silicon `macos-15` runner and uv/Python 3.12. It installs the project
-and test tools into `.venv`, runs a small offline E2E suite (`tests/`: fake apps,
-microphone and Jev) and compilation checks, then builds distributions. It needs no
-API credentials or speech model download. Real-app behavior is tested locally by
-`scripts/native_matrix.py`; `tests/test_matrix_routing_e2e.py` keeps every matrix
-goal's routing and approval rules checked in CI. A required `test` check
+`.github/workflows/ci.yml` checks the catalog, runs offline pipeline replays and compilation on Apple Silicon, then builds and smoke-tests the installed distribution. CI needs no credentials, microphone or Accessibility permissions. A required `test` check
 must be configured in GitHub branch rules; the publishing workflow does not wait
 for CI automatically.
 
@@ -401,24 +391,13 @@ Typing/app confidence below 0.65 and workflow/interaction confidence below 0.82 
 Sensitive goal wording is blocked before Jev. `--dry-run` still sends bounded
 state to TypeSafe but stops before the first effect, including preparation.
 
-Offline production-pipeline checks leave `.build/python-e2e.json` and
-`.build/typing-e2e.json`. The typing checks fake only Jev and native API boundaries,
-exercising production discovery, semantics, safety, dispatch, and verification.
-`python -m scripts.test_typing_native` creates a uniquely named disposable
-TextEdit fixture, restores the starting foreground app, then sends `open TextEdit
-and type ...` through the production CLI. Scripted Jev chooses activation, any
-necessary field focus, and insertion from fresh menus; `--live-jev` uses TypeSafe.
-Only TextEdit activation and the identified fixture's body may receive runtime
-effects. Match its unique title and AXDocument URL when present; require the exact
-fixture baseline before insertion. Success requires verified app preparation and
-exact insertion (`workflow_verified=true`), not an already-focused-editor preflight.
-It writes `.build/typing-native.json` and fails on missing permissions/readiness.
-`--inspect Notes` or `--inspect TextEdit` reads a running app's editor capability/
-error facts without activation, effects, provider calls, or printing document text.
-The command harness is independently checked with fake native boundaries in
-`.build/native-harness-e2e.json`; this artifact is offline evidence only. This development Python host currently
-has no AX permission: native insertion remains unverified. User-run reports show
-their CLI host has permission; permission attribution differs between hosts.
+### Transcript matrix
+
+`scripts/scenarios.py` groups contracts by capability. A case fixes the transcript, required action sequence, starting state, independent evidence and any special approval or refusal policy. Stable IDs support prefix selection. Add a case when functionality changes, keeping the existing expected behavior independent of the implementation.
+
+`scripts/matrix.py` uses the same `spoken_goal` and `run_goal` path as a committed utterance. Each new step receives fresh desktop state and the history of verified actions. The runner records bounded discovery facts, request choices, selected operations and commands, approval decisions and native verification. Local commands, privacy blocks and denied selection sharing must make zero provider calls. Vocabulary cases use the production preferences API with an isolated suite.
+
+`scripts/fixtures.py` owns the test apps and independent evidence such as page events, accessibility reads and exact text and caret checks. Account-backed cases require supervised preparation. Never automatically send to an agent. A missing prerequisite, timeout, unverified effect or interruption cannot yield a green run. `.build/matrix.json` checkpoints the planned IDs and finished rows so `python -m scripts.matrix failed` can retry only outstanding work. `tests/test_matrix.py` checks the full routing catalog and representative offline replays, including failed real-world editor shapes. Those checks provide no native acceptance evidence.
 
 Native discovery reports `text_field_checks` (at most 32 records) with roles,
 focus, AXEnabled error/type/Boolean result, and write/focus capabilities; ancestry

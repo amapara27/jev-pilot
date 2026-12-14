@@ -270,33 +270,30 @@ Jev Pilot's PyPI package and installed command are both named `jvpilot`; `python
 
 In each new terminal, run `source .venv/bin/activate` from the checkout before starting the development CLI or running checks.
 
-CI runs a small offline suite that uses fake apps, a fake microphone and a fake Jev. To run it locally:
+### Testing a change
+
+Run from the checkout. Pick the smallest group that covers your change.
 
 ```sh
-uv pip install pip 'setuptools>=77' packaging pyyaml
-python -m unittest discover -s tests -p 'test_*.py' -v
+python -m scripts.matrix --list             # preview every transcript and expected action
+python -m scripts.matrix sanity             # quick regression set
+python -m scripts.matrix browser.chrome     # one browser
+python -m scripts.matrix text commands      # two categories
+python -m scripts.matrix agents.codex.draft # one real-app case
+python -m scripts.matrix failed             # failed and unfinished cases from the last run
+python -m scripts.matrix                    # everything, including supervised checks
 ```
 
-Real-app behavior is tested with the native matrix. It needs Accessibility for your terminal and a configured API key, and it calls live Jev:
+The categories are `desktop`, `windows`, `commands`, `text`, `finder`, `browser` (Safari, Chrome and Helium), `controls`, `vocabulary`, `safety`, `agents` (Claude and Codex) and `notes`. Use `--list` with any selection. The sanity set samples established features. It does not certify every integration.
 
-```sh
-python -m scripts.native_matrix --list          # show cases
-python -m scripts.native_matrix                 # run every case once
-python -m scripts.native_matrix --only v0.2 --repeat 3
-python -m scripts.native_matrix --only latency
-python -m scripts.native_matrix --only v0.3     # new editing and named-click checks
-python -m scripts.native_matrix --only sanity   # everything that worked before v0.4
-python -m scripts.native_matrix --only v0.5     # local Chrome agent fixture and TextEdit window placement
-python -m scripts.native_matrix --only new      # v0.4 and v0.5 cases
-python -m scripts.native_matrix --voice         # file transcription for historical comparisons
-python -m scripts.native_matrix --live-voice --draft
-python -m scripts.native_matrix --live-voice --push-to-talk
-```
+Each case starts at the final transcript, observes the Mac, calls live Jev as needed, and checks native effects independently. Local commands and early refusals must stay local. Vocabulary cases teach a name in temporary preferences before using it. No microphone, audio generation or speech model is involved.
 
-The matrix opens its own disposable TextEdit document, Safari window and Finder folder, then checks results independently using AppleScript, page events and Accessibility reads. The latency cases move the fixture caret after Jev chooses an insertion and verify that the document stays untouched. Live voice replays synthesized speech at microphone pace and measures from the speech boundary or simulated key release to dispatch completion. It always runs the sanity phase before the new phase, records only the names of privacy problems in live requests (never their content), saves results to `.build/native-matrix.json`, and exits nonzero if any case does not pass. The panel cases move the pointer briefly to click Approve and Deny. Leave the Mac alone while it runs, because it moves focus between apps and uses your clipboard (plain text is restored afterward).
+Use an Accessibility-trusted terminal with a TypeSafe key and allow Automation for fixture apps. Leave the Mac alone during automation. The runner changes focus, uses the clipboard and clicks its own approval panel. It restores saved clipboard formats on exit. Browser searches can appear in history. Quit personal Chrome or Helium instances for URL-launch checks so macOS can target the temporary profile. The other-monitor case needs two displays.
 
-The release gate runs everything that needs no live services: dependency pins, compilation, the offline suite compared with a recorded baseline, and the hardening contract in `tests/test_hardening_e2e.py`. Record the baseline once with `python -m scripts.v04_gate --record-baseline`, then run `python -m scripts.v04_gate`. Add `--native` in an Accessibility-trusted Terminal to also run the native matrix. Leave the Mac alone while it runs, because it moves focus between apps and overwrites your clipboard.
+Real agent and Notes cases prompt for prepared test data. Use disposable chats and a test Notes account. Drafts and notes can remain and sync. A real send always requires a separate approval. A cleared message box proves only a local change. Missing prerequisites are reported as `required` and keep the run from passing.
+
+Read the first failing stage in the terminal. The checkpoint in `.build/matrix.json` includes expected actions, observations, Jev choices, approvals, verification, independent evidence and timings. The previous run is kept in `.build/matrix.previous.json`. Use `--report PATH` to keep a separate run and supply that path again with `failed`.
+
+Add cases in [scripts/scenarios.py](scripts/scenarios.py) with a stable category ID, transcript, expected route, setup and observable result. Keep expectations fixed during product repairs. CI runs `python -m unittest discover -s tests -v` to check the catalog and replay representative workflows offline. Live desktop results are reported separately.
 
 See [the architecture guide](docs/ARCHITECTURE.md) for implementation details. Restart the listener after changing code.
-
-To compare a recording of your voice through file transcription, live capture, and simulated push-to-talk, use `scripts/test_stt_e2e.py` with the same `JEV_STT_AUDIO` and `JEV_STT_EXPECTED` environment values. Set `JEV_STT_MODE` to `file`, `live`, or `push_to_talk`, then run `python -m scripts.test_stt_e2e`. This calls no Jev and performs no desktop actions; its latest result is `.build/stt-e2e.json`. Simulated push-to-talk does not test your physical key or microphone.

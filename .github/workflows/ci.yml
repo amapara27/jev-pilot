@@ -32,13 +32,15 @@ jobs:
           version: "0.13.1"
           python-version: ${{ matrix.python }}
           enable-cache: false
-      - name: Install jvpilot and test tools
+      - name: Install jvpilot
         run: |
           uv venv --python ${{ matrix.python }}
-          uv pip install -e . pip 'setuptools>=77' packaging pyyaml
-      # Offline E2E with fake apps/provider; real-app behavior is the local native matrix (runners lack Accessibility).
-      - name: Run offline tests
-        run: .venv/bin/python -m unittest discover -s tests -p 'test_*.py' -v
+          uv pip install -e .
+      # No live account or desktop access on CI.
+      - name: Validate the transcript catalog and offline workflow replays
+        run: |
+          .venv/bin/python -m scripts.matrix --list
+          .venv/bin/python -m unittest discover -s tests -v
       - name: Check Python compilation
         run: .venv/bin/python -m compileall -q app scripts tests
       - name: Build package

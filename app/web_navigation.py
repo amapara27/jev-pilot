@@ -17,11 +17,19 @@ WEBSITES = {"youtube": "https://www.youtube.com/", "google": "https://www.google
             "reddit": "https://www.reddit.com/", "stripe": "https://stripe.com/",
             "gmail": "https://mail.google.com/"}
 SEARCH_SITES = {"google": ("https://www.google.com/search", "q"),
-                "youtube": ("https://www.youtube.com/results", "search_query")}
+                "youtube": ("https://www.youtube.com/results", "search_query"),
+                "github": ("https://github.com/search", "q"),
+                "mdn": ("https://developer.mozilla.org/en-US/search", "q"),
+                "pypi": ("https://pypi.org/search/", "q"),
+                "maps": ("https://www.google.com/maps/search/", "query"),
+                "amazon": ("https://www.amazon.com/s", "k")}
+SITE_NAMES = "|".join(SEARCH_SITES)
+CHROMIUM_CLICK_BROWSERS = {"com.google.Chrome", "net.imput.helium"}
+CLICK_BROWSERS = {"com.apple.Safari", *CHROMIUM_CLICK_BROWSERS}
 
 
 # "In YouTube, search for X": the site comes first, so "search" alone must not mean Finder.
-SITE_FIRST_SEARCH = r"\b(?:in|on)\s+(?:google|youtube)\s*,?\s*search(?:\s+for)?\s+"
+SITE_FIRST_SEARCH = rf"\b(?:in|on)\s+(?:{SITE_NAMES})\s*,?\s*search(?:\s+for)?\s+"
 
 
 def suffix_search_span(goal: str) -> tuple[int, int, int] | None:
@@ -36,7 +44,7 @@ def suffix_search_span(goal: str) -> tuple[int, int, int] | None:
         return None
     if re.match(r'(?:in\s+)?Finder\b', goal[search.end():], re.I):
         return None
-    site = re.search(r'(?<=\s)(?:on|in)\s+(?:youtube|google)(?=\s+(?:in|using|with)\s+[^.!?]+[.!?]?$|\s*[.!?]?$)', masked[search.end():], re.I)
+    site = re.search(rf'(?<=\s)(?:on|in)\s+(?:{SITE_NAMES})(?=\s+(?:in|using|with)\s+[^.!?]+[.!?]?$|\s*[.!?]?$)', masked[search.end():], re.I)
     if site is None:
         return None
     start, end = search.end(), search.end() + site.start()
@@ -110,7 +118,7 @@ def search_url(site: str, query: str) -> str | None:
     if any(ord(c) < 32 or c in "\u2028\u2029" for c in query):
         return None
     base, parameter = SEARCH_SITES[site]
-    return base + "?" + urlencode({parameter: query})
+    return base + ("?api=1&" if site == "maps" else "?") + urlencode({parameter: query})
 
 
 def browser_url(text, window) -> str | None:

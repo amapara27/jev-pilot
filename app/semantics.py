@@ -7,8 +7,9 @@ import re
 from urllib.parse import urlsplit
 
 from .models import ActionCandidate, JSONValue
+from .commands import FIELD, TITLE, RESULT, SELECT_FILE, text_edit
 from .agent_control import agent_prompt
-from .web_navigation import SITE_FIRST_SEARCH, WEB_OPERATIONS, navigation_spans, normalize_web_url, search_url, suffix_search_span
+from .web_navigation import SITE_NAMES, SITE_FIRST_SEARCH, WEB_OPERATIONS, navigation_spans, normalize_web_url, search_url, suffix_search_span
 from .interactions import PATTERNS, QUOTES, command_actions, action_operation
 
 
@@ -25,7 +26,7 @@ OPERATIONS = {
     "KEYBOARD_ACTION": "Perform an explicit supplied command in its observed editor/menu/window context. No payload. Follow next_command; maximize means enter full screen, minimize means minimize that window. Enter is separate from typing and unavailable in Terminal.",
     "SCROLL": "Send one wheel event to an observed scrollable area with remaining range. No payload. Follow next_command; never scroll without a grounded scroll target.",
     "OPEN_WEBSITE": "Open an exact named-site/domain/HTTP URL span in an installed browser. Use the requested browser, else the active browser, else the default_browser. Never insert into an editor.",
-    "SEARCH_WEB": "Search a supplied website_search target (Google or YouTube) with an exact query span. Choose the default browser unless explicitly requested. Never use Finder search or type into an editor.",
+    "SEARCH_WEB": "Search a supplied website_search target for the named site with an exact query span. Choose the default browser unless explicitly requested. Never use Finder search or type into an editor.",
     "PREPARE_SEARCH": "Activate Finder's observed Find menu to expose a search query field. Carry the query span (or none); do not enter it yet.",
     "SEARCH": "Set Finder's observed search query to an exact text span. Never type a search into a document.",
     "CREATE_NOTE": "Press Notes' uniquely observed New Note control. Carry the future typing span (or none), without insertion. Observe the new empty body before typing.",
@@ -244,6 +245,15 @@ def extract_payloads(goal: str) -> dict[str, dict[str, JSONValue]]:
             raise SemanticError("The agent prompt is empty.")
         return {"none": {"description": "No payload."},
                 "span_0": {"start": prompt.start, "end": prompt.end, "text": value}}
+    field = FIELD.fullmatch(goal)
+    if field:
+        start, end = field.span('text')
+        if re.fullmatch(QUOTES, field['text']):
+            start, end = start + 1, end - 1
+        if start >= end:
+            raise SemanticError('The requested text is empty.')
+        return {'none': {'description': 'No payload.'},
+                'span_0': {'start': start, 'end': end, 'text': goal[start:end]}}
     spans: list[tuple[int, int]] = []
 
     def add(start: int, end: int) -> None:
@@ -258,7 +268,7 @@ def extract_payloads(goal: str) -> dict[str, dict[str, JSONValue]]:
         add(match.start() + 1, match.end() - 1)
     # ponytail: narrow English span proposals; add forms when real workflows need them.
     verbs = re.finditer(
-        r"\b(?:type(?:\s+command)?|write|dictate|insert|(?:search|find|locate)(?:\s+(?:in\s+)?(?:Finder|Google|YouTube|(?:the\s+)?web))?(?:\s+for)?|google|run(?:\s+command)?)\s+",
+        rf"\b(?:type(?:\s+command)?|write|dictate|insert|(?:search|find|locate)(?:\s+(?:in\s+)?(?:Finder|{SITE_NAMES}|(?:the\s+)?web))?(?:\s+for)?|google|run(?:\s+command)?)\s+",
         goal,
         re.IGNORECASE,
     )
@@ -304,12 +314,20 @@ def requested_click(goal: str, label: str) -> bool:
 def required_workflow_operations(goal: str) -> set[str]:
     """Recognize supported completion requirements while shielding quoted/typed text."""
 
+    if FIELD.fullmatch(goal):
+        return {'TYPE_TEXT'}
+    if TITLE.fullmatch(goal) or RESULT.fullmatch(goal):
+        return {'PRESS_CONTROL'}
+    if SELECT_FILE.fullmatch(goal):
+        return {'SELECT_ITEM', 'OPEN_ITEM'}
+    if text_edit(goal):
+        return {'KEYBOARD_ACTION'}
     prompt = agent_prompt(goal)
     if prompt:
         return {'TYPE_TEXT', 'KEYBOARD_ACTION'} if prompt.send else {'TYPE_TEXT'}
     command = re.sub(r'"(?:\\.|[^"\\])*"|“[^”]*”|(?<!\w)\x27[^\x27]*\x27(?!\w)', lambda match: " " * len(match.group()), goal)
     typing = re.search(r"\b(?:type|write|dictate|insert)\s+", command, re.IGNORECASE)
-    search = re.search(SITE_FIRST_SEARCH + r"|\b(?:google\s+|search\s+(?:(?:the\s+)?web|google|youtube)(?:\s+for)?\s+)", command, re.IGNORECASE)
+    search = re.search(SITE_FIRST_SEARCH + rf"|\b(?:google\s+|search\s+(?:(?:the\s+)?web|{SITE_NAMES})(?:\s+for)?\s+)", command, re.IGNORECASE)
     web_search = search is not None and (typing is None or search.start() < typing.start())
     suffix = suffix_search_span(goal)
     web_search = web_search or suffix is not None

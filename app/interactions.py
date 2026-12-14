@@ -9,6 +9,7 @@ from time import monotonic
 from AppKit import NSPasteboard, NSPasteboardTypeString
 from Quartz import kCGEventFlagMaskShift
 
+from .commands import FIELD, TITLE, RESULT, text_edit
 from .agent_control import AGENTS, agent_prompt
 from .window_layout import LAYOUT_COMMANDS, destination, layout_steps
 from .text_input import MAX_VALUE_CHARACTERS, TextInputError, expected_insertion, native_true, utf16_length
@@ -27,7 +28,7 @@ MENU_LABELS = {
     'address_bar': {'open location', 'open location…', 'open location...'},
     'zoom_in': {'zoom in'}, 'zoom_out': {'zoom out'}, 'reset_zoom': {'actual size'},
 }
-TEXT_COMMANDS = {'select_all', 'copy', 'cut', 'paste', 'undo', 'redo', 'enter', 'delete_last_word', 'new_paragraph'}
+TEXT_COMMANDS = {'replace_text', 'select_last_sentence', 'select_all', 'copy', 'cut', 'paste', 'undo', 'redo', 'enter', 'delete_last_word', 'new_paragraph'}
 BROWSER_COMMANDS = set(MENU_LABELS) - TEXT_COMMANDS - {'find'}
 WINDOW_ATTRIBUTES = {'minimize': 'AXMinimized', 'maximize': 'AXFullScreen'}
 WINDOW_COMMANDS = WINDOW_ATTRIBUTES.keys() | LAYOUT_COMMANDS
@@ -68,6 +69,11 @@ QUOTES = r'"(?:\\.|[^"\\])*"|“[^”]*”|(?<!\w)\x27[^\x27]*\x27(?!\w)'
 def command_actions(goal, *, with_positions=False):
     """Find explicit ordered commands, shielding quotes and dictated/search text."""
 
+    edit = text_edit(goal)
+    if edit:
+        return [(0, edit[0])] if with_positions else [edit[0]]
+    if FIELD.fullmatch(goal) or TITLE.fullmatch(goal) or RESULT.fullmatch(goal):
+        return []
     prompt = agent_prompt(goal)
     if prompt:
         return ([(prompt.end, 'enter')] if with_positions else ['enter']) if prompt.send else []
@@ -147,6 +153,8 @@ class InteractionTarget:
     samples: tuple = field(default=(), compare=False, repr=False)
     window_attribute: str = ''
     window_value: bool | None = None
+    edit_range: tuple | None = None
+    replacement: str = ''
     frame: tuple | None = None
     destination: tuple | None = None
 
@@ -299,6 +307,19 @@ class NativeInteractions:
             if editor.value and text.settable(editor.element, 'AXSelectedTextRange'):
                 add('select_all', editor.element)
             add('enter', editor.element)
+            edit = getattr(self, 'edit', None)
+            if edit and edit[0] in commands and text.settable(editor.element, 'AXSelectedTextRange'):
+                command, old, new = edit
+                if command == 'select_last_sentence':
+                    match = re.search(r'(?:^|(?<=[.!?\n]))[^.!?\n]*[.!?]*\s*\Z', editor.value.rstrip())
+                    if match and match[0].strip(' .!?\t\n'):
+                        start = match.start() + len(match[0]) - len(match[0].lstrip())
+                        add(command, editor.element, edit_range=(utf16_length(editor.value[:start]), utf16_length(match[0].strip())))
+                elif (old and new and old != new and editor.selected_text_writable and editor.value.find(old) == editor.value.rfind(old) >= 0
+                      and len(editor.value) - len(old) + len(new) <= MAX_VALUE_CHARACTERS
+                      and not any(ord(c) < 32 for c in new)):
+                    start = editor.value.index(old)
+                    add(command, editor.element, edit_range=(utf16_length(editor.value[:start]), utf16_length(old)), replacement=new)
             if editor.selected_text_writable:
                 if editor.role == 'AXTextArea' and len(editor.value) + 2 <= MAX_VALUE_CHARACTERS:
                     add('new_paragraph', editor.element)
@@ -412,8 +433,8 @@ class NativeInteractions:
         """Read native window bounds in display points."""
 
         ax = self.text.ax
-        position = self.geometry(window, 'AXPosition', ax.kAXValueCGPointType)
-        size = self.geometry(window, 'AXSize', ax.kAXValueCGSizeType)
+        position = self.geometry(window, 'AXPosition', getattr(ax, 'kAXValueCGPointType', 1))
+        size = self.geometry(window, 'AXSize', getattr(ax, 'kAXValueCGSizeType', 2))
         return position + size if position and size and min(size) > 0 else None
 
     def window_control(self, window, attribute):
@@ -484,8 +505,9 @@ class NativeInteractions:
         if target.destination:
             ax = self.text.ax
             sent = False
-            for attribute, kind, pair in [('AXSize', ax.kAXValueCGSizeType, target.destination[2:]),
-                                          ('AXPosition', ax.kAXValueCGPointType, target.destination[:2])]:
+            # Resizing at the original position can clamp the height against the display edge.
+            for attribute, kind, pair in [('AXPosition', ax.kAXValueCGPointType, target.destination[:2]),
+                                          ('AXSize', ax.kAXValueCGSizeType, target.destination[2:])]:
                 value = ax.AXValueCreate(kind, pair)
                 if value is None or not guard():
                     raise TextInputError('Window layout interrupted. Check the current size and position.', effect_sent=sent)
@@ -513,19 +535,21 @@ class NativeInteractions:
         if command == 'new_paragraph':
             self.text.insert(target.editor, '\n\n', guard)
             return
-        if command == 'delete_last_word':
-            selection = last_word_range(target.editor)
+        if command == 'delete_last_word' or target.edit_range:
+            selection = target.edit_range or last_word_range(target.editor)
             value = self.text.ax.AXValueCreate(self.text.ax.kAXValueCFRangeType, selection)
             if value is None or not guard():
-                raise TextInputError('The editor changed before word selection; no effect was sent.')
+                raise TextInputError('The editor changed before selection; no effect was sent.')
             error = self.text.ax.AXUIElementSetAttributeValue(target.element, 'AXSelectedTextRange', value)
             current = self.text.recheck(target.editor, self.text.application(target.pid), target.window)
             expected = replace(target.editor, selection=selection)
             if error or not current or not self.text.same_target(expected, current, typing=True) or not guard():
-                raise TextInputError('Word selection could not be verified; no text was deleted.', effect_sent=True)
-            error = self.text.ax.AXUIElementSetAttributeValue(target.element, 'AXSelectedText', '')
+                raise TextInputError('Selection could not be verified. Editing stopped.', effect_sent=True)
+            if command == 'select_last_sentence':
+                return
+            error = self.text.ax.AXUIElementSetAttributeValue(target.element, 'AXSelectedText', target.replacement)
             if error:
-                raise TextInputError('Word deletion was uncertain; it was not retried.', effect_sent=True)
+                raise TextInputError('The edit was uncertain and was not retried.', effect_sent=True)
             return
         if command == 'select_all':
             value = self.text.ax.AXValueCreate(self.text.ax.kAXValueCFRangeType, (0, utf16_length(target.editor.value)))
@@ -604,6 +628,11 @@ class NativeInteractions:
         same = current and self.text.same_target(original, current, typing=False) and current.focused
         if target.command == 'enter' and target.bundle in AGENTS.values():
             return bool(same and original.value and current.value == '' and current.selection == (0, 0))
+        if target.edit_range:
+            if target.command == 'select_last_sentence':
+                return bool(same and current.value == original.value and current.selection == target.edit_range)
+            return bool(same and current.value == expected_insertion(original.value, target.edit_range, target.replacement)
+                        and current.selection == (target.edit_range[0] + utf16_length(target.replacement), 0))
         if target.command in {'delete_last_word', 'new_paragraph'}:
             selection = last_word_range(original) if target.command == 'delete_last_word' else original.selection
             inserted = '' if target.command == 'delete_last_word' else '\n\n'
