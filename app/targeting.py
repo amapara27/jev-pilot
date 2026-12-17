@@ -6,7 +6,7 @@ import re
 from .agent_control import AGENTS
 from .commands import FIELD, NUMBER, RESULT, ORDINALS, normalized_label, title_request
 from .semantics import SemanticError, SemanticMenu
-from .text_input import TextField
+from .text_input import TERMINALS, TextField
 from .web_navigation import CLICK_BROWSERS
 
 
@@ -131,7 +131,7 @@ def scoped_menu(desktop, goal, state, targets, payloads):
         raise SemanticError('No matching accessible target was found.')
     item = matches[0]
     if field:
-        if bundle in {'com.apple.Terminal', 'com.googlecode.iterm2'}:
+        if bundle in TERMINALS:
             raise SemanticError('Terminal input is unavailable.')
         if not (item.can_type or item.focusable and not item.focused):
             raise SemanticError('The requested field does not currently support verified input.')
@@ -154,7 +154,7 @@ def local_help(desktop, state):
         return 'Open an app. Enable Accessibility for more commands.'
     if any(item.kind == 'control' for item in state.workflow_targets) or state.text_fields:
         examples.append('show numbers')
-    if any(item.can_type for item in state.text_fields) and state.active.bundle_id not in {'com.apple.Terminal', 'com.googlecode.iterm2'}:
+    if any(item.can_type for item in state.text_fields) and state.active.bundle_id not in TERMINALS:
         examples.append('type hello')
     if any(item.can_type and item.selection[1] for item in state.text_fields):
         examples.append('copy this into a new note')
@@ -170,7 +170,7 @@ def selected_text(desktop):
 
     state = desktop.snapshot()
     if (not state.ax_trusted or not state.active or state.editor_diagnostics.get('front_app_check') == 'disagreed'
-            or state.active.bundle_id in {'com.apple.Terminal', 'com.googlecode.iterm2'}):
+            or state.active.bundle_id in TERMINALS):
         raise SemanticError('Focus a readable selection first.')
     text = desktop.text
     app = text.application(state.active.pid)

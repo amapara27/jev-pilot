@@ -39,6 +39,12 @@ class TextInputError(RuntimeError):
         self.effect_sent = effect_sent
 
 
+# Text typed or keys pressed here run as shell commands; every guard uses this one set.
+TERMINALS = frozenset({'com.apple.Terminal', 'com.googlecode.iterm2', 'com.cmuxterm.app', 'com.mitchellh.ghostty',
+                       'dev.warp.Warp-Stable', 'net.kovidgoyal.kitty', 'com.github.wez.wezterm', 'org.alacritty',
+                       'co.zeit.hyper', 'org.tabby'})
+
+
 def utf16_length(text: str) -> int:
     """Use native UTF-16 units rather than Python code points for caret arithmetic."""
 
@@ -102,7 +108,7 @@ class TextField:
             expected_insertion(self.value, self.selection, "")
         except (TextInputError, UnicodeError):
             return False
-        if self.bundle_id == "com.apple.Terminal":
+        if self.bundle_id in TERMINALS:
             # Never mistake a selection in Terminal's output for the input caret.
             return self.role == "AXTextArea" and self.selection == (utf16_length(self.value), 0)
         return self.selected_text_writable or self.keyboard_writable
@@ -428,7 +434,7 @@ class NativeText:
                        and empty_message(target, self) and prosemirror(target, self) and self.settable(target.element, "AXValue"))
         empty_value = empty_value or agent_value
         use_setter = empty_value or (target.selected_text_writable and not safari_keyboard and not agent_keyboard)
-        if target.bundle_id == "com.apple.Terminal" and controls:
+        if target.bundle_id in TERMINALS and controls:
             raise TextInputError("Terminal typing cannot contain submission or control characters.")
         if controls and (not use_setter or target.role != "AXTextArea"
                          or any(c not in "\n\t\u2028\u2029" for c in controls)):

@@ -20,6 +20,7 @@ from Foundation import NSUserDefaults
 
 from app import decision as decision_module
 from app.agent_control import AGENTS
+from app.generic import KINDS as GENERIC_KINDS
 from app.app_catalog import APP_ALIASES
 from app.cli import _confirm_action, _save_report
 from app.config import ConfigurationError, load_api_key
@@ -34,6 +35,10 @@ from .fixtures import (ROOT, SAMPLE, Chromium, Fixtures, Unavailable, answer_pan
                        preserve_clipboard, wait_for)
 from .generic_loop import generic_cases
 from .scenarios import SANITY, Case, catalog, composer
+
+
+# Controls the generic agent cases may press in the user's real Claude/Codex; anything else is blocked.
+GENERIC_AGENT_CONTROLS = re.compile(r'\b(?:new\s+chat|settings|stop|copy|chat|work)\b', re.I)
 
 
 @contextmanager
@@ -109,8 +114,13 @@ class RecordingDesktop(MacDesktop):
             if (self.case.group != 'agents' and not self.case.id.startswith('generic.agents.')
                     and action.kind not in {'OPEN_APP', 'FOCUS_APP'}):
                 raise DesktopError("Unexpected agent effect.")
-            if action.kind == 'KEYBOARD_ACTION' and not self.send_authorized:
+            # Generic steps carry their effect kind in the verb; the same guards apply to them.
+            kind = GENERIC_KINDS[action.parameters['verb']] if action.kind == 'GENERIC' else action.kind
+            if kind == 'KEYBOARD_ACTION' and not self.send_authorized:
                 raise DesktopError("Unapproved agent submission blocked by the harness.")
+            if action.kind == 'GENERIC' and (kind == 'TYPE_TEXT' or kind == 'PRESS_CONTROL'
+                                             and not GENERIC_AGENT_CONTROLS.search(action.parameters.get('label', ''))):
+                raise DesktopError("Unexpected agent control.")
             if action.kind == 'PRESS_CONTROL' and (self.case.deny or action.parameters.get('label') != 'Jev Matrix'):
                 raise DesktopError("Unexpected agent control.")
         if self.case.group == 'agents' and bundle != AGENTS[self.case.id.split('.')[1]]:
@@ -236,7 +246,12 @@ def evaluate(case, row):
         # Judged on outcome, approvals and proof; decision-only steps (area, DONE) are expected.
         if denied:
             return 'approval'
-        return 'pass' if proof and sent and verified and outcome == 'completed' else 'effect' if sent else 'dispatch'
+        if proof and sent and verified and outcome == 'completed':
+            return 'pass'
+        if not sent:
+            return 'dispatch'
+        # A claimed completion the screen contradicts is worse than a real effect the loop couldn't prove.
+        return 'false_done' if outcome == 'completed' else 'false_unverified' if proof else 'effect'
     if case.route == 'LOCAL':
         expected = {'show numbers': 'targets', 'hide numbers': 'hidden', 'what can I say here': 'type hello'}
         local = not calls and not sent and verified and outcome == 'completed'

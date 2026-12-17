@@ -23,9 +23,10 @@ from .app_catalog import APP_ALIASES
 from .commands import spoken_number
 from .decision import MAX_CHOICE_OPTIONS, JevCallError, _validate_answer
 from .models import ActionCandidate, JevDecision
+from .interactions import QUOTES
 from .safety import disposition, requires_confirmation
 from .semantics import extract_payloads
-from .text_input import TextInputError, native_true
+from .text_input import TERMINALS, TextInputError, expected_insertion, native_true
 from .web_navigation import BROWSER_BUNDLES, CHROMIUM_CLICK_BROWSERS, browser_url, normalize_web_url, search_url
 
 MAX_STEPS = 6
@@ -46,8 +47,17 @@ TYPING = re.compile(r"\b(?:type|write|enter|fill|put|insert|dictate|call(?:ed)?|
 # Addresses never leave the Mac: "Settings for example.com…" is sent as "Settings for this site…".
 HOSTS = re.compile(r"https?://\S*|(?:https?://)?(?:[\w-]+\.)+(?:com|org|net|io|dev|app|edu|gov|co|ai|localhost|me|tv|uk|us)\b(?::\d+)?(?:/\S*)?", re.I)
 HOME = str(Path.home())  # a folder path names the user; it is sent as ~/…
+# More personal data in labels: addresses, local hosts, multi-part domains (app.notion.so), long digit runs (phone, account).
+# ponytail: a two-part domain with an unlisted TLD (example.ca) still goes out; file names (notes.txt) must not be mangled.
+EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+PERSONAL = [(re.compile(r"\b(?:localhost|\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?(?:/\S*)?", re.I), 'this site'),
+            (re.compile(r"\b(?:[\w-]+\.){2,}[a-z]{2,24}\b(?::\d+)?(?:/\S*)?|\b[\w-]+\.[a-z]{2,24}/\S*", re.I), 'this site'),
+            (re.compile(r"\d{6,}"), '#')]
+USER = re.compile(rf"\b{re.escape(Path.home().name)}\b", re.I)  # Finder's sidebar names the home folder by user name
 # These list the user's own pages; they are history, not commands.
 PRIVATE_MENUS = {'History', 'Bookmarks', 'Favorites'}
+# Submenus that list files, profiles or accounts.
+PRIVATE_SUBMENUS = {'Open Recent', 'Recent Items', 'Profiles', 'People', 'Move to', 'Copy to', 'Move To', 'Copy To'}
 PRESS_ROLES = {'AXButton', 'AXLink', 'AXCheckBox', 'AXRadioButton', 'AXPopUpButton', 'AXMenuButton', 'AXMenuItem',
                'AXDisclosureTriangle', 'AXTab', 'AXComboBox'}
 FIELD_ROLES = {'AXTextField', 'AXTextArea', 'AXSearchField', 'AXComboBox'}
@@ -110,6 +120,7 @@ class Element:
     state: dict = field(default_factory=dict)
     url: str | None = field(default=None, repr=False)
     web: bool = False
+    sig: tuple | None = field(default=None, repr=False)  # title and description when observed; rechecked before acting
 
     def facts(self):
         return {'scope': 'control', 'role': self.role.removeprefix('AX'), 'label': self.label, 'area': self.area, **self.state}
@@ -137,7 +148,7 @@ def words(text):
 def named(goal, label):
     """The user named this control: its label shares a word (or a listed synonym) with the request."""
 
-    asked = words(re.sub(r'"[^"]*"|“[^”]*”', ' ', goal))
+    asked = words(_unquoted(goal))
     asked |= {other for word in asked for other in SYNONYMS.get(word, ())}
     return bool(asked & words(label))
 
@@ -172,6 +183,15 @@ def designated(goal, element, position=0):
     return named(goal, element.label) or position is not None and element.state.get('position') == position
 
 
+def _private(value):
+    """Labels leave the Mac: drop addresses, hosts, paths, the user's name and long numbers."""
+
+    value = HOSTS.sub('this site', EMAIL.sub('an address', value)).replace(HOME, '~')
+    for pattern, replacement in PERSONAL:
+        value = pattern.sub(replacement, value)
+    return USER.sub('home', value)
+
+
 def _clean(value, limit=80):
     if not isinstance(value, str):
         return ''
@@ -199,7 +219,7 @@ def observe(desktop):
     found, visited, results, pages, scrollables = [], 0, [], [], []
 
     def add(node, role, label, area, verbs, web, **state):
-        label, area = (HOSTS.sub('this site', value).replace(HOME, '~') for value in (label, area))
+        label, area = (_private(value) for value in (label, area))
         found.append(Element(f'e{len(found)}', role, label, area, tuple(verbs), pid, bundle, node, window,
                              {key: value for key, value in state.items() if value is not None}, web=web))
 
@@ -255,6 +275,8 @@ def observe(desktop):
                 found[-1].url = normalize_web_url(str(url.absoluteString())) if hasattr(url, 'absoluteString') else None
                 if web and desktop.workflows.result_link(node):
                     results.append(found[-1])
+        if found and found[-1].element is node:
+            found[-1].sig = (title, description)
         children = text.read(node, 'AXChildren') or ()
         queue.extend((child, area, web) for child in children)
     _positions(desktop, results)
@@ -263,7 +285,7 @@ def observe(desktop):
     # A field editor (Finder's rename box) can live outside the window's tree; the focused field is always offered.
     focused = text.read(application, 'AXFocusedUIElement')
     if (focused is not None and text.read(focused, 'AXRole') in FIELD_ROLES and text.settable(focused, 'AXValue')
-            and not any(text.equal(focused, e.element) for e in found if 'TYPE' in e.verbs)):
+            and _safe(text, focused) and not any(text.equal(focused, e.element) for e in found if 'TYPE' in e.verbs)):
         label = _clean(text.read(focused, 'AXTitle')) or _clean(text.read(focused, 'AXDescription')) or 'text field'
         add(focused, text.read(focused, 'AXRole'), label, 'focused', ['TYPE'], False, focused=True)
     _menu_items(text, application, add, {_clean(text.read(w, 'AXTitle'), 60) for w in text.read(application, 'AXWindows') or ()})
@@ -314,8 +336,8 @@ def _menu_items(text, application, add, windows=frozenset()):
             if budget[0] <= 0:
                 return
             title = _clean(text.read(item, 'AXTitle'), 60)
-            if not title or path == ['Window'] and title in windows:
-                continue  # the Window menu's window list names other pages
+            if not title or path == ['Window'] and title in windows or title in PRIVATE_SUBMENUS:
+                continue  # the Window menu's window list names other pages; recent-file and account lists name the user's own
             submenus = [child for child in text.read(item, 'AXChildren') or () if text.read(child, 'AXRole') == 'AXMenu']
             if submenus:
                 walk(submenus[0], path + [title])
@@ -434,7 +456,7 @@ def _decision(semantic, probabilities, confidences, response, latency, action=No
                        getattr(usage, 'input_tokens', None), getattr(usage, 'output_tokens', None), latency)
 
 
-def decide(goal, view, history, verified_steps, ask, apps, elements=None, withheld=frozenset()):
+def decide(goal, view, history, verified_steps, ask, apps, elements=None, withheld=frozenset(), area_confidence=None):
     """One request: verb, a target head per verb, and the payload span."""
 
     elements = elements if elements is not None else view['elements']
@@ -500,6 +522,8 @@ def decide(goal, view, history, verified_steps, ask, apps, elements=None, withhe
         confidences['payload'] = confidence
     else:
         payload = 'none'  # verbs without text ignore the span, so it can't weaken or authorize anything
+    if area_confidence is not None:
+        confidences['area'] = area_confidence  # an element picked from a guessed area is only as sure as that guess
     semantic = {'operation': f'GENERIC_{verb}', 'target_id': target,
                 'target': {**targets.get(target, {}), 'command': None}, 'payload_id': payload, 'payload': payloads[payload]}
     return verb, target, payload, payloads, _decision(semantic, probabilities, confidences, response, latency)
@@ -543,8 +567,10 @@ def build_action(goal, verb, target, text, view, desktop, apps, follow_up=False)
         description = f'Open {apps.get(target, target)}.'
     mapped = ActionCandidate(f'GENERIC:{verb}:{target}', KINDS[verb], parameters, description)
     confirm = requires_confirmation(mapped) or bool(element and DISCARDING.search(element.label))
-    # Enter can submit a web form or a chat; there it always asks.
-    confirm = confirm or verb == 'KEY' and parameters['command'] == 'enter' and (view['browser'] or view['bundle'] in AGENTS.values())
+    confirm = confirm or verb == 'CLEAR' and element.role == 'AXTextArea'  # emptying a text area can wipe a document
+    # Enter can submit a web form or a chat (Electron chat composers are web content); there it always asks.
+    confirm = confirm or verb == 'KEY' and parameters['command'] == 'enter' and (
+        view['browser'] or any(e.web and e.state.get('focused') for e in view['elements']))
     return ActionCandidate(f'GENERIC:{verb}:{target}', 'GENERIC', {**parameters, 'requires_confirmation': confirm}, description)
 
 
@@ -563,6 +589,8 @@ def policy(action, confidence, *, auto_approve_basic=False):
     """The existing disposition for the equivalent action kind; discarding labels always ask."""
 
     mapped = replace(action, kind=KINDS[action.parameters['verb']])
+    if action.parameters['bundle_identifier'] in TERMINALS and mapped.kind == 'TYPE_TEXT':
+        return 'deny'  # typed text in a terminal is one key away from running
     result = disposition(mapped, confidence, auto_approve_basic=auto_approve_basic)
     return 'confirm' if result == 'allow' and action.parameters['requires_confirmation'] else result
 
@@ -592,16 +620,24 @@ def execute(desktop, action):
             q.CGEventPostToPid(desktop.generic_view['pid'], event)
         return
     element = next(e for e in desktop.generic_view['elements'] if e.id == parameters['element_id'])
-    if text.read(element.element, 'AXRole') != element.role:
+    if not _unchanged(text, element):
         # Pages re-render (YouTube rebuilds its player bar); take the one current element with the same identity.
+        # A relabeled or re-pointed node is not what was approved, so it fails this and must be found by identity.
         fresh = [e for e in observe(desktop)['elements'] if e.key == element.key]
         if len(fresh) != 1:
             raise TextInputError('The chosen element changed before the action; no effect was sent.')
         element = fresh[0]
         desktop.generic_view['elements'] = [fresh[0] if e.id == parameters['element_id'] else e
                                             for e in desktop.generic_view['elements']]
+    front_window = text.read(text.application(desktop.generic_view['pid']), 'AXFocusedWindow')
+    if element.area != 'menu bar' and element.window is not None and not (
+            front_window is not None and text.equal(front_window, element.window)):
+        raise TextInputError('Another window or sheet came in front of the chosen element; no effect was sent.')
     if verb in {'SCROLL_UP', 'SCROLL_DOWN'}:
         _wheel(desktop, element, 1 if verb == 'SCROLL_UP' else -1)
+        return
+    if verb == 'TYPE':
+        _type(desktop, element, parameters['text'])
         return
     if verb == 'PRESS':
         if element.web:
@@ -622,16 +658,66 @@ def execute(desktop, action):
                 ax.AXUIElementPerformAction(element.element, 'AX' + verb.title())
     elif verb == 'SELECT':
         error = ax.AXUIElementSetAttributeValue(element.element, 'AXSelected', True)
-    else:
-        error = ax.AXUIElementSetAttributeValue(element.element, 'AXFocused', True)
-        if not error:
-            current = text.read(element.element, 'AXValue')
-            if verb == 'CLEAR' or not current:
-                error = ax.AXUIElementSetAttributeValue(element.element, 'AXValue', '' if verb == 'CLEAR' else parameters['text'])
-            else:
-                error = ax.AXUIElementSetAttributeValue(element.element, 'AXSelectedText', parameters['text'])
+    else:  # CLEAR
+        if not _safe(text, element.element):
+            raise TextInputError('This field is secure or protected; no effect was sent.')
+        error = (ax.AXUIElementSetAttributeValue(element.element, 'AXFocused', True)
+                 or ax.AXUIElementSetAttributeValue(element.element, 'AXValue', ''))
     if error:
         raise TextInputError(f'The Accessibility effect failed ({int(error)}); it was not retried.', effect_sent=True)
+
+
+def _unchanged(text, element):
+    """The node still shows what was observed (and approved): same role, title, description and link target."""
+
+    if text.read(element.element, 'AXRole') != element.role:
+        return False
+    if element.sig is not None and (_clean(text.read(element.element, 'AXTitle')),
+                                    _clean(text.read(element.element, 'AXDescription'))) != element.sig:
+        return False
+    if element.role == 'AXLink' and element.url:
+        url = text.read(element.element, 'AXURL')
+        return hasattr(url, 'absoluteString') and normalize_web_url(str(url.absoluteString())) == element.url
+    return True
+
+
+def _safe(text, node):
+    """text_input's ancestry rule: no secure, password or protected-content field or ancestor."""
+
+    text.scan_deadline = monotonic() + 0.5
+    return text.safe_ancestry(node)
+
+
+def _type(desktop, element, words):
+    """Type through the shared insertion path: secure-field, focus, control-character and exact-value checks apply."""
+
+    text, pid = desktop.text, desktop.generic_view['pid']
+    application = text.application(pid)
+
+    def focused():
+        current = text.read(application, 'AXFocusedUIElement')
+        return current is not None and bool(text.equal(current, element.element))
+
+    if not _safe(text, element.element):
+        raise TextInputError('This field is secure or protected; no text was sent.')
+    if not focused():
+        text.ax.AXUIElementSetAttributeValue(element.element, 'AXFocused', True)
+        deadline = monotonic() + 0.5
+        while not focused() and monotonic() < deadline:
+            sleep(0.03)
+    text.scan_deadline = monotonic() + 0.5
+    field = text.inspect(element.element, pid, element.bundle, element.window,
+                         element.element if focused() else None)
+    if field is None or not field.can_type:
+        raise TextInputError('The field gave no readable text and caret to check typing against; no text was sent.')
+    text.scan_composer = element.bundle in AGENTS.values()
+    text.insert(field, words, focused)
+    expected = expected_insertion(field.value, field.selection, words)
+    deadline = monotonic() + 1
+    while text.read(element.element, 'AXValue') not in (expected, expected + '\n'):  # ProseMirror keeps a final break
+        if monotonic() >= deadline:
+            raise TextInputError('The typed text was not observed in the field; it was not retried.', effect_sent=True)
+        sleep(0.05)
 
 
 def _wheel(desktop, element, direction):
@@ -725,7 +811,7 @@ CLICKING = re.compile(r"\b(?:click|tap|press|choose)\b", re.I)
 
 
 def _unquoted(goal):
-    return re.sub(r'"[^"]*"|“[^”]*”', ' ', goal)
+    return re.sub(QUOTES, ' ', goal)  # dictated text never names a control
 
 
 def eligible(goal):
@@ -774,6 +860,10 @@ def run(report, goal, desktop, *, ask, approve, cancel_event=None, auto_approve_
     clicking = bool(CLICKING.search(_unquoted(goal)))
     position = ordinal(goal)  # designates once, on the page where it was said
     before_keys, before_focus = set(), set()  # what the screen showed before the last step (empty after a hand-off)
+    # The fast path's typed span is in the field already; the first generic step may not type it again.
+    typed = any(s.get('verified') and s['decision']['semantic']['operation'] == 'TYPE_TEXT' for s in report['steps'])
+    app_pid = None  # the loop acts only in the app it started in, or one its own step opened
+    area_confidence = None
     for _ in range(MAX_STEPS):
         if cancel_event is not None and cancel_event.is_set():
             report.update(outcome='cancelled', reason='Stopped before the next desktop effect; completed effects remain.')
@@ -785,6 +875,11 @@ def run(report, goal, desktop, *, ask, approve, cancel_event=None, auto_approve_
             view = _settled(desktop, observe(desktop))
         elif history and {'url', 'title', 'windows', 'pid'} & set(history[-1]['changed']):
             view = _settled(desktop, view)
+        if app_pid is None:
+            app_pid = view['pid']
+        elif view['pid'] != app_pid:
+            report.update(outcome='incomplete', reason='The front app changed; no further effect was sent.')
+            return report
         view['elements'] = [e for e in view['elements'] if e.key not in done]
         desktop.generic_view = view
         report.setdefault('generic_observations', []).append(view['diagnostics'])
@@ -817,8 +912,13 @@ def run(report, goal, desktop, *, ask, approve, cancel_event=None, auto_approve_
                 'verified_steps': verified_steps, 'history': history}}, ask)
             report['steps'].append({'index': len(report['steps']) + 1, 'decision': area.to_dict(),
                                     'effect_sent': False, 'verified': False, 'generic': True})
+            area_confidence = area.confidence
         verb, target, payload, payloads, decision = decide(goal, view, history, verified_steps, ask, apps, elements,
-                                                           withheld=done & {'OPEN_SEARCH', 'OPEN_APP'} | ({'KEY'} if history and history[-1]['verb'] != 'TYPE' else set()))
+                                                           withheld=done & {'OPEN_SEARCH', 'OPEN_APP'}
+                                                           | ({'KEY'} if history and history[-1]['verb'] != 'TYPE' else set())
+                                                           | ({'TYPE'} if typed else set()),
+                                                           area_confidence=area_confidence)
+        typed, area_confidence = False, None
         step = {'index': len(report['steps']) + 1, 'decision': decision.to_dict(), 'effect_sent': False,
                 'verified': False, 'generic': True}
         report['steps'].append(step)
@@ -861,6 +961,13 @@ def run(report, goal, desktop, *, ask, approve, cancel_event=None, auto_approve_
         report['verified'] = verified
         if timing:
             timing('execution')
+        if 'pid' in what and not (verb in {'OPEN_APP', 'OPEN_SEARCH', 'NEW_TAB'} or element is not None and element.role == 'AXLink'):
+            # Another app came forward on its own (or the user switched); its change is not this step's effect.
+            step.update(verified=False, verification={'reason': 'front_app_changed', 'changed': what})
+            report.update(verified=False, outcome='incomplete', reason='The front app changed; no further effect was sent.')
+            return report
+        if 'pid' in what:
+            app_pid = None  # the step opened another app on purpose; continue there
         if not verified:
             report.update(outcome='unverified', reason=f'{verb.title()} produced no observable change; it was not retried.')
             return report

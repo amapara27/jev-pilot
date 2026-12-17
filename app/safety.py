@@ -10,16 +10,23 @@ from .models import ActionCandidate
 from .agent_control import AGENTS
 from .web_navigation import WEB_OPERATIONS, normalize_web_url
 from .interactions import WINDOW_COMMANDS
+from .text_input import TERMINALS
 
 
 # User preference: these tab commands never prompt, even at low confidence.
 UNPROMPTED_TABS = {'new_tab': {'com.apple.Safari'},
                    'close_tab': {'com.apple.Safari', 'com.google.Chrome', 'net.imput.helium'}}
 # Clicks on these words (in a label or a link's destination) still ask: they send, commit, grant, remove or sign in/out.
+# Enter in these sends a message. ponytail: a list; an unlisted chat app's Enter follows the generic loop's web rule.
+MESSAGING = frozenset({'com.tinyspeck.slackmacgap', 'com.apple.MobileSMS', 'com.hnc.Discord', 'net.whatsapp.WhatsApp',
+                       'desktop.WhatsApp', 'com.microsoft.teams2', 'com.microsoft.teams', 'ru.keepcoder.Telegram',
+                       'org.whispersystems.signal-desktop', 'com.facebook.archon', 'com.apple.FaceTime'})
 COMMITTING_LABEL = re.compile(r"\b(?:send|submit|pay|order|checkout|check\s+out|confirm|sign[-\s]*(?:out|in|up)|log[-\s]*(?:out|in)|post|publish|"
                               r"unsubscribe|subscribe|transfer|eject|install|uninstall|restart|shut\s+down|quit|"
                               r"allow|accept|agree|authori[sz]e|grant|remove|add\s+to\s+(?:cart|bag)|book|reserve|donate|"
-                              r"share|invite|discard|don[\u2019']?t\s+save|reply|forward|push|merge)\b", re.I)
+                              r"share|invite|discard|don[\u2019']?t\s+save|reply|forward|push|merge|"
+                              r"subscription|deactivate|revoke|disconnect|leave|block|unfollow|archive|revert|"
+                              r"end\s+call|hang\s+up|empty|overwrite)\b", re.I)
 # Opening these runs code or hands off to another app or URL; they are never opened by voice.
 RUNNABLE_SUFFIXES = {".app", ".command", ".sh", ".workflow", ".scpt", ".scptd", ".pkg", ".mpkg", ".dmg", ".webloc", ".url",
                      ".terminal", ".tool", ".zsh", ".bash", ".csh", ".jar", ".action", ".applescript", ".osax",
@@ -64,7 +71,7 @@ def requires_confirmation(action: ActionCandidate) -> bool:
     """Keep risky interactions and unfamiliar controls interactive even with --yes."""
 
     if (action.kind == 'KEYBOARD_ACTION' and action.parameters.get('command') == 'enter'
-            and action.parameters.get('bundle_identifier') in AGENTS.values()):
+            and action.parameters.get('bundle_identifier') in set(AGENTS.values()) | MESSAGING):
         return True
     if action.parameters.get('requires_confirmation'):
         return True
@@ -91,7 +98,7 @@ def disposition(action: ActionCandidate, confidence: float, *, auto_approve_basi
             in UNPROMPTED_TABS.get(action.parameters.get('command'), ())):
         return 'allow'
     if action.kind in {'KEYBOARD_ACTION', 'SCROLL'}:
-        if action.parameters.get('bundle_identifier') in {'com.apple.Terminal', 'com.googlecode.iterm2'} and action.kind == 'KEYBOARD_ACTION' and action.parameters.get('command') not in WINDOW_COMMANDS:
+        if action.parameters.get('bundle_identifier') in TERMINALS and action.kind == 'KEYBOARD_ACTION' and action.parameters.get('command') not in WINDOW_COMMANDS:
             return 'deny'
         return 'confirm' if requires_confirmation(action) or confidence < 0.82 else 'allow'
     if action.kind in WEB_OPERATIONS:
@@ -102,7 +109,7 @@ def disposition(action: ActionCandidate, confidence: float, *, auto_approve_basi
     if action.kind == "PRESS_CONTROL":
         label = action.parameters.get("label", "")
         if (blocked_goal(label) or blocked_goal(_url_words(action.parameters.get("url")))
-                or action.parameters.get("bundle_identifier") in {"com.apple.Terminal", "com.googlecode.iterm2"}):
+                or action.parameters.get("bundle_identifier") in TERMINALS):
             return "deny"
         if requires_confirmation(action):
             return "confirm"

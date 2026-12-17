@@ -13,7 +13,7 @@ from .commands import FIELD, TITLE, RESULT, text_edit
 from .agent_control import AGENTS, agent_prompt, empty_message, message_field
 from .window_layout import LAYOUT_COMMANDS, destination, layout_steps
 from .web_navigation import CHROMIUM_CLICK_BROWSERS
-from .text_input import MAX_VALUE_CHARACTERS, TextInputError, expected_insertion, native_true, utf16_length
+from .text_input import MAX_VALUE_CHARACTERS, TERMINALS, TextInputError, expected_insertion, native_true, utf16_length
 
 
 # Menu actions must exist and be enabled in the foreground app.
@@ -296,7 +296,7 @@ class NativeInteractions:
                                                 page_busy=page_busy, reset_zoom_enabled=reset_zoom_enabled, focus_sensitive=sensitive,
                                                 zoom=zoom, samples=tuple(samples), **kwargs))
 
-        terminal = state.active.bundle_id in {'com.apple.Terminal', 'com.googlecode.iterm2'}
+        terminal = state.active.bundle_id in TERMINALS
         self.diagnostics['window_control_checks'] = []
         for command, attribute in WINDOW_ATTRIBUTES.items():
             value, check = self.window_control(window, attribute)
