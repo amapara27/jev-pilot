@@ -1,0 +1,91 @@
+import unittest
+from types import SimpleNamespace
+
+from app.generic import Element, amount, build_action, decide, eligible, named, ordinal, policy, site_url, spans
+from app.semantics import extract_payloads, required_workflow_operations
+from app.runtime import _unrecognized
+
+
+def answer(choice, criteria, confidence=0.95):
+    return SimpleNamespace(choice=choice, confidence=confidence,
+                           probabilities={key: float(key == choice) for key in criteria})
+
+
+class Client:
+    """Answers with fixed choices and records what would leave the Mac."""
+
+    def __init__(self, **choices):
+        self.choices, self.sent = choices, None
+
+    def __call__(self, state, questions):
+        self.sent = state
+        picks = {name: answer(self.choices.get(name, next(iter(q.criteria))), q.criteria) for name, q in questions.items()}
+        return SimpleNamespace(choices=picks, model='test', request_id=None, usage=None), 1
+
+
+def element(id, label, role='AXButton', verbs=('PRESS',), web=True, area='page'):
+    return Element(id, role, label, area, verbs, 1, 'com.apple.Safari', object(), object(), web=web)
+
+
+VIEW = {'pid': 1, 'bundle': 'com.apple.Safari', 'name': 'Safari', 'browser': True, 'elements': [
+    element('e0', 'Pause (k)'), element('e1', 'Close Other Tabs', 'AXMenuItem', area='menu bar', web=False),
+    element('e2', 'Search', 'AXTextField', ('TYPE', 'CLEAR')), element('e3', 'Subscribe'), element('e4', 'Sign out')]}
+
+
+class Generic(unittest.TestCase):
+    def test_spans_are_exact_words(self):
+        goal = 'look up python decorators.'
+        texts = {p['text'] for key, p in spans(goal).items() if key != 'none'}
+        self.assertIn('python decorators', texts)
+        self.assertTrue(all(goal[p['start']:p['end']] == p['text'] for key, p in spans(goal).items() if key != 'none'))
+
+    def test_naming_and_safety(self):
+        self.assertTrue(named('stop generating', 'Stop response'))
+        self.assertFalse(named('stop generating', 'Subscribe'))
+        desktop = SimpleNamespace(default_browser=lambda: 'com.apple.Safari')
+        verdicts = {}
+        for target, goal in {'e0': 'pause the video', 'e3': 'pause the video', 'e1': 'close the other tabs',
+                             'e4': 'sign out please', 'e2': 'clear the search box'}.items():
+            verb = 'CLEAR' if target == 'e2' else 'PRESS'
+            verdicts[target] = policy(build_action(goal, verb, target, None, VIEW, desktop, {}), 0.95)
+        self.assertEqual(verdicts, {'e0': 'allow', 'e3': 'confirm', 'e1': 'confirm', 'e4': 'confirm', 'e2': 'allow'})
+
+    def test_decision_sends_facts_not_handles(self):
+        client = Client(verb='OPEN_SEARCH', target_OPEN_SEARCH='site_google')
+        goal = 'look up python decorators'
+        span = next(k for k, p in spans(goal).items() if p.get('text') == 'python decorators')
+        client.choices['payload'] = span
+        verb, target, payload, payloads, decision = decide(goal, VIEW, [], [], client, {'com.apple.Notes': 'Notes'})
+        self.assertEqual((verb, target, payloads[payload]['text']), ('OPEN_SEARCH', 'site_google', 'python decorators'))
+        self.assertNotIn('DONE', client.sent['semantic_options']['verbs'])  # nothing verified yet
+        self.assertEqual(client.sent['semantic_options']['targets']['e0'],
+                         {'scope': 'control', 'role': 'Button', 'label': 'Pause (k)', 'area': 'page'})
+        action = build_action(goal, verb, target, payloads[payload]['text'], VIEW,
+                              SimpleNamespace(default_browser=lambda: 'com.apple.Safari'), {})
+        self.assertEqual(action.parameters['url'], 'https://www.google.com/search?q=python+decorators')
+        self.assertEqual(policy(action, 0.95), 'allow')
+
+    def test_request_parsing(self):
+        self.assertEqual((ordinal('click the second one'), ordinal('scroll to the top')), (2, None))
+        self.assertTrue(eligible('click the second one'))
+        self.assertFalse(eligible('click save'))
+        self.assertEqual((amount('skip ahead ten seconds'), amount('go back 2 minutes'), amount('turn it down')), (10, 120, None))
+        self.assertFalse(named('find pricing on this page', 'Reload this page'))
+        self.assertTrue(named('skip ahead ten seconds', 'Seek slider'))
+        self.assertEqual(extract_payloads('find pricing on this page')['span_0']['text'], 'pricing')
+        self.assertEqual(required_workflow_operations('open youtube and search for lofi beats'), {'OPEN_WEBSITE', 'SEARCH_WEB'})
+        self.assertIn('/maps/dir/', site_url('maps', 'the airport', 'directions to the airport'))
+
+    def test_routing(self):
+        finder = SimpleNamespace(frontmost=lambda: SimpleNamespace(bundleIdentifier=lambda: 'com.apple.finder'))
+        safari = SimpleNamespace(frontmost=lambda: SimpleNamespace(bundleIdentifier=lambda: 'com.apple.Safari'))
+        self.assertTrue(_unrecognized('pause the video', safari))
+        self.assertTrue(_unrecognized('search for best pizza near me', safari))
+        self.assertFalse(_unrecognized('search for jevneedle', finder))
+        self.assertFalse(_unrecognized('copy', safari))
+        self.assertFalse(_unrecognized('delete this note', safari))
+        self.assertIn('destination=the+airport', site_url('directions', 'the airport'))
+
+
+if __name__ == '__main__':
+    unittest.main()

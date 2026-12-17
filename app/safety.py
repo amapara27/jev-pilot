@@ -16,7 +16,7 @@ from .interactions import WINDOW_COMMANDS
 UNPROMPTED_TABS = {'new_tab': {'com.apple.Safari'},
                    'close_tab': {'com.apple.Safari', 'com.google.Chrome', 'net.imput.helium'}}
 # Clicks on these words (in a label or a link's destination) still ask: they send, commit, grant, remove or sign in/out.
-COMMITTING_LABEL = re.compile(r"\b(?:send|submit|pay|order|checkout|check\s+out|confirm|sign\s*(?:out|in)|log\s*(?:out|in)|post|publish|"
+COMMITTING_LABEL = re.compile(r"\b(?:send|submit|pay|order|checkout|check\s+out|confirm|sign[-\s]*(?:out|in|up)|log[-\s]*(?:out|in)|post|publish|"
                               r"unsubscribe|subscribe|transfer|eject|install|uninstall|restart|shut\s+down|quit|"
                               r"allow|accept|agree|authori[sz]e|grant|remove|add\s+to\s+(?:cart|bag)|book|reserve|donate|"
                               r"share|invite|discard|don[\u2019']?t\s+save|reply|forward|push|merge)\b", re.I)

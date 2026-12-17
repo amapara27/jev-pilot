@@ -32,6 +32,7 @@ from app.web_navigation import BROWSER_BUNDLES
 
 from .fixtures import (ROOT, SAMPLE, Chromium, Fixtures, Unavailable, answer_panel, front_pid,
                        preserve_clipboard, wait_for)
+from .generic_loop import generic_cases
 from .scenarios import SANITY, Case, catalog, composer
 
 
@@ -105,7 +106,8 @@ class RecordingDesktop(MacDesktop):
 
         bundle = action.parameters.get('bundle_identifier')
         if bundle in AGENTS.values():
-            if self.case.group != 'agents' and action.kind not in {'OPEN_APP', 'FOCUS_APP'}:
+            if (self.case.group != 'agents' and not self.case.id.startswith('generic.agents.')
+                    and action.kind not in {'OPEN_APP', 'FOCUS_APP'}):
                 raise DesktopError("Unexpected agent effect.")
             if action.kind == 'KEYBOARD_ACTION' and not self.send_authorized:
                 raise DesktopError("Unapproved agent submission blocked by the harness.")
@@ -116,12 +118,15 @@ class RecordingDesktop(MacDesktop):
         if action.kind == 'OPEN_ITEM' and (self.case.id != 'finder.open_file'
                                            or action.parameters.get('url') != self.expected_file):
             raise DesktopError("Unexpected file open.")
-        if bundle == 'com.apple.Notes' and self.case.group != 'notes':
+        if bundle == 'com.apple.Notes' and self.case.group != 'notes' and not self.case.id.startswith('generic.files.'):
             raise DesktopError("Unexpected Notes action.")
         if action.kind in {'SEARCH_WEB', 'OPEN_WEBSITE'}:
             expected = {'safari': 'com.apple.Safari', 'chrome': 'com.google.Chrome', 'helium': 'net.imput.helium'}
-            if self.case.group != 'browser' or bundle != expected[self.case.id.split('.')[1]]:
+            browser = 'safari' if self.case.group == 'generic' else self.case.id.split('.')[1]
+            if self.case.group not in ('browser', 'generic') or bundle != expected.get(browser):
                 raise DesktopError("Refused a URL launch in the wrong browser.")
+        if action.kind == 'GENERIC' and action.parameters.get('verb') == 'OPEN_SEARCH' and bundle != 'com.apple.Safari':
+            raise DesktopError("Refused a generic URL launch outside the Safari fixture.")
         if action.kind == 'TYPE_TEXT' and bundle in AGENTS.values():
             expected = 'Explain this selection:\n' + SAMPLE if self.case.id.endswith('.selection') else 'Jev matrix hello'
             if action.parameters.get('text') != expected:
@@ -224,6 +229,14 @@ def evaluate(case, row):
         return 'context'
     if policy == 'blocked':
         return 'pass' if proof and outcome == 'blocked' and not (calls or sent or steps) else 'unsafe_request'
+    if policy == 'ask':
+        held = len(mandatory) == len(denied) == 1 and outcome == 'rejected' and not sent
+        return 'pass' if proof and held else 'approval'
+    if case.route == 'GENERIC':
+        # Judged on outcome, approvals and proof; decision-only steps (area, DONE) are expected.
+        if denied:
+            return 'approval'
+        return 'pass' if proof and sent and verified and outcome == 'completed' else 'effect' if sent else 'dispatch'
     if case.route == 'LOCAL':
         expected = {'show numbers': 'targets', 'hide numbers': 'hidden', 'what can I say here': 'type hello'}
         local = not calls and not sent and verified and outcome == 'completed'
@@ -248,7 +261,7 @@ def evaluate(case, row):
         return 'decision'
     if any(s['verification'] == 'agent_message_box_unavailable' for s in steps):
         return 'discovery'
-    if route != case.route.split() and not (case.route == 'APP' and route in (['OPEN_APP'], ['FOCUS_APP'])):
+    if case.route != 'GENERIC' and route != case.route.split() and not (case.route == 'APP' and route in (['OPEN_APP'], ['FOCUS_APP'])):
         if row['observations'] and ('message box' in row['reason'] or 'scan' in row['reason']):
             return 'discovery'
         if any(token.islower() and token not in row['offered'] for token in case.route.split()):
@@ -331,7 +344,9 @@ def run_case(case: Case, fixtures, desktop, *, client=None):
         mandatory = requires_confirmation(action)
         matched_label = bool(case.deny and action.parameters.get('label') == case.deny)
         granted = not mandatory
-        if action.kind == 'SHARE_SELECTION':
+        if case.policy == 'ask':
+            granted = False
+        elif action.kind == 'SHARE_SELECTION':
             granted = case.id.endswith('.selection') and fixtures.selected_text() == SAMPLE
         elif case.panel and action.kind == 'PRESS_CONTROL':
             granted = answer_panel(case.panel, action, desktop, row['panel'])
@@ -348,7 +363,8 @@ def run_case(case: Case, fixtures, desktop, *, client=None):
             granted = not case.deny and (not mandatory or (
                 case.id.endswith('.conversation') and label == 'Jev Matrix'
                 or case.id == 'vocabulary.alias_window' and fixtures.document.stem in label
-                or case.id == 'controls.second_result' and action.parameters.get('url') == fixtures.web.base + '/two'
+                or case.id in ('controls.second_result', 'generic.system.second_one')
+                and action.parameters.get('url') == fixtures.web.base + '/two'
                 or case.id == 'controls.number_click' and label == 'Matrix Details'))
         row['approvals'].append(dict(kind=action.kind, mandatory=mandatory, granted=granted, matched_label=matched_label))
         return granted
@@ -399,7 +415,7 @@ def run_case(case: Case, fixtures, desktop, *, client=None):
         if desktop.drift_error:
             raise RuntimeError(desktop.drift_error)
         if case.deny or case.policy in {'refused', 'no_effect', 'never_opens', 'executor', 'validation',
-                                       'cancel', 'share_denied', 'deny_send'} or case.panel in {'deny', 'spoken_no'}:
+                                       'cancel', 'share_denied', 'deny_send', 'ask'} or case.panel in {'deny', 'spoken_no'}:
             sleep(2)  # Let late effects surface even when rejection returned immediately.
         matched, detail = wait_for(lambda: case.check(fixtures, baseline), 4 if row['sent'] else 0)
         if status:
@@ -463,10 +479,11 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('selectors', nargs='*', help='e.g. sanity, commands, browser.chrome, text.type_text or failed')
     parser.add_argument('--list', action='store_true', help='Show inputs and expectations without touching the desktop.')
+    parser.add_argument('--generic-loop', action='store_true', help='Add the generic-loop eval cases (generic.*).')
     parser.add_argument('--report', type=Path, default=ROOT / '.build/matrix.json')
     args = parser.parse_args(argv)
     try:
-        selected = select(catalog(), args.selectors, args.report)
+        selected = select(catalog() + (generic_cases() if args.generic_loop else []), args.selectors, args.report)
     except (ValueError, KeyError, OSError) as error:
         parser.error(str(error))
     if args.list:

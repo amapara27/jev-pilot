@@ -4,16 +4,17 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Callable
+from typing import Callable, Iterator
 import unicodedata
-from time import monotonic
+from time import monotonic, sleep
 
 import ApplicationServices as AX
 from AppKit import NSAttributedString
 from CoreFoundation import CFEqual
 import Quartz
 
-from .agent_control import AGENT_NODE_LIMIT, AGENTS
+from .web_navigation import CLICK_BROWSERS
+from .agent_control import AGENT_NODE_LIMIT, AGENTS, empty_message, prosemirror
 
 
 MAX_VALUE_CHARACTERS = 65_536
@@ -59,20 +60,18 @@ def expected_insertion(value: str, selection: tuple[int, int], text: str) -> str
     return prefix + text + suffix
 
 
-def unicode_chunks(text: str) -> list[tuple[int, ...]]:
+def unicode_chunks(text: str) -> Iterator[str]:
     """Keep surrogate pairs together in bounded paired keyboard events."""
 
-    chunks, current = [], []
-    for character in text:
-        raw = character.encode("utf-16-le")
-        units = [int.from_bytes(raw[index:index + 2], "little") for index in range(0, len(raw), 2)]
-        if len(current) + len(units) > 20:
-            chunks.append(tuple(current))
-            current = []
-        current.extend(units)
-    if current:
-        chunks.append(tuple(current))
-    return chunks
+    start = length = 0
+    for index, character in enumerate(text):
+        units = 2 if ord(character) > 0xFFFF else 1
+        if length + units > 20:
+            yield text[start:index]
+            start, length = index, 0
+        length += units
+    if length:
+        yield text[start:]
 
 
 @dataclass(frozen=True)
@@ -126,6 +125,7 @@ class NativeText:
         self.previous: tuple[TextField, ...] = ()
         self.next_id = 0
         self.scan_deadline = float("inf")
+        self.scan_composer = False
         self.diagnostics: dict[str, object] = {}
 
     def count_reason(self, group: str, reason: str) -> None:
@@ -333,30 +333,37 @@ class NativeText:
                             "queued_nodes_dropped": 0}
         focused = self.read(application, "AXFocusedUIElement")
         queue, deferred = deque([window]), deque()
-        # Inspect deep focused editors directly, but a focused sidebar row/table
-        # must not bring its entire subtree ahead of the actual document pane.
-        if focused is not None and self.read(focused, "AXRole") in TEXT_ROLES:
+        agent = bundle_id in AGENTS.values()
+        composer = agent and self.scan_composer
+        # A composer must be reachable through the visible window, even when focused.
+        if not composer and focused is not None and self.read(focused, "AXRole") in TEXT_ROLES:
             queue.appendleft(focused)
         visited, fields = [], []
         # Electron sidebars can put the message box beyond the ordinary 256-node limit.
-        limit = AGENT_NODE_LIMIT if bundle_id in AGENTS.values() else MAX_NODES
+        limit = AGENT_NODE_LIMIT if agent else MAX_NODES
+        if bundle_id in CLICK_BROWSERS and getattr(self, 'scan_forms', False):
+            limit = 2048
         while (queue or deferred) and len(visited) < limit and len(fields) < MAX_FIELDS and monotonic() < self.scan_deadline:
             element = (queue or deferred).popleft()
             if element is None or any(self.equal(element, old) for old in visited):
                 continue
             visited.append(element)
-            if not self.safe_ancestry(element):
+            # Walk only structural AX attributes in Electron. inspect checks the entire
+            # ancestry before reading any field label, value or selection.
+            if not agent and not self.safe_ancestry(element):
                 self.diagnostics["protected_or_unreadable_nodes"] += 1
                 continue
-            if bundle_id in AGENTS.values() and native_true(self.read(element, 'AXHidden')):
-                continue
-            item = self.inspect(element, pid, bundle_id, window, focused)
-            if item:
-                fields.append(item)
             role = self.read(element, "AXRole")
+            if composer and role in {'AXStaticText', 'AXImage', 'AXButton', 'AXLink'}:
+                continue
+            if (agent or getattr(self, 'scan_forms', False)) and native_true(self.read(element, 'AXHidden')):
+                continue
             # A text area's inline content is not another editor pane. Avoid
             # spending the discovery budget on every paragraph or attachment.
             if role in TEXT_ROLES:
+                item = self.inspect(element, pid, bundle_id, window, focused)
+                if item:
+                    fields.append(item)
                 continue
             children = None
             if role in COLLECTION_ROLES or role == "AXScrollArea":
@@ -376,7 +383,8 @@ class NativeText:
                     # while collection children remain behind sibling panes.
                     queue.extendleft(reversed(pending))
         self.diagnostics.update(visited_nodes=len(visited),
-                                scan_limit_reached=bool(queue or deferred or self.diagnostics["queued_nodes_dropped"]))
+                                scan_limit_reached=bool(queue or deferred or self.diagnostics["queued_nodes_dropped"]
+                                                        or monotonic() >= self.scan_deadline))
         self.previous = tuple(fields)
         return self.previous
 
@@ -402,36 +410,58 @@ class NativeText:
         if error != 0:
             raise TextInputError(f"macOS did not confirm field focus (AX error {error}).", effect_sent=True)
 
-    def insert(self, target: TextField, text: str, guard: Callable[[], bool]) -> None:
+    def insert(self, target: TextField, text: str, guard: Callable[[], bool], *, empty_value=False) -> None:
         """Replace AXSelectedText or send paired Unicode events, never replay errors."""
 
         if not target.can_type or not text:
             raise TextInputError("The focused field has no readable text/caret baseline.")
         if len(expected_insertion(target.value, target.selection, text)) > MAX_VALUE_CHARACTERS:
             raise TextInputError("The insertion exceeds the local document verification limit.")
+        # Safari and Chromium can acknowledge AXSelectedText on a web input without inserting text.
+        safari_keyboard = target.bundle_id in CLICK_BROWSERS and target.role == "AXTextField" and target.keyboard_writable
         controls = [character for character in text if unicodedata.category(character) == "Cc" or character in "\u2028\u2029"]
+        # Deliver ordinary ProseMirror input events without replacing the editor's full value.
+        agent_keyboard = (self.scan_composer and not controls and target.keyboard_writable
+                          and empty_message(target, self) and prosemirror(target, self))
+        # An empty ProseMirror composer ignores AXSelectedText; its whole value keeps line breaks and posts no key.
+        agent_value = (self.scan_composer and bool(controls) and target.role == "AXTextArea"
+                       and empty_message(target, self) and prosemirror(target, self) and self.settable(target.element, "AXValue"))
+        empty_value = empty_value or agent_value
+        use_setter = empty_value or (target.selected_text_writable and not safari_keyboard and not agent_keyboard)
         if target.bundle_id == "com.apple.Terminal" and controls:
             raise TextInputError("Terminal typing cannot contain submission or control characters.")
-        if controls and (not target.selected_text_writable or target.role != "AXTextArea" or any(c not in "\n\t\u2028\u2029" for c in controls)):
+        if controls and (not use_setter or target.role != "AXTextArea"
+                         or any(c not in "\n\t\u2028\u2029" for c in controls)):
             raise TextInputError("This field cannot insert multiline/control text without keyboard actions.")
-        if not guard():
+        # For a composer the first event guard must see the empty baseline after event preparation.
+        if (use_setter or not self.scan_composer) and not guard():
             raise TextInputError("The foreground or focused editor changed before insertion.")
-        if target.selected_text_writable:
+        if use_setter:
+            if empty_value and not agent_value and (target.value != '' or target.selection != (0, 0)):
+                raise TextInputError('Whole-value insertion requires a verified empty message box.')
             # Setter failure may still have changed text. Never fall back after dispatch.
-            error = self.ax.AXUIElementSetAttributeValue(target.element, "AXSelectedText", text)
+            error = self.ax.AXUIElementSetAttributeValue(target.element, "AXValue" if empty_value else "AXSelectedText", text)
             if error != 0:
                 raise TextInputError(f"Text insertion was uncertain (AX error {error}); it was not retried.", effect_sent=True)
+            if agent_value:
+                # Codex applies the value ~60 ms later and leaves the caret at 0; place it after the prompt once it lands.
+                deadline = monotonic() + 0.5
+                while self.read(target.element, "AXValue") not in (text, text + "\n") and monotonic() < deadline:
+                    sleep(0.02)
+                self.ax.AXUIElementSetAttributeValue(target.element, "AXSelectedTextRange", self.ax.AXValueCreate(
+                    self.ax.kAXValueCFRangeType, (utf16_length(text), 0)))
             return
         if not self.quartz.CGPreflightPostEventAccess():
             raise TextInputError("macOS has not granted keyboard event posting permission.")
         events = []
-        for units in unicode_chunks(text):
+        for chunk in unicode_chunks(text):
+            length = utf16_length(chunk)
             pair = [self.quartz.CGEventCreateKeyboardEvent(None, 0, down) for down in (True, False)]
             if any(event is None for event in pair):
                 raise TextInputError("macOS could not create Unicode keyboard events.")
             for event in pair:
                 self.quartz.CGEventSetFlags(event, 0)
-                self.quartz.CGEventKeyboardSetUnicodeString(event, len(units), units)
+                self.quartz.CGEventKeyboardSetUnicodeString(event, length, chunk)
             events.append(pair)
         sent = False
         for down, up in events:

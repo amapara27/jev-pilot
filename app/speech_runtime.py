@@ -140,6 +140,7 @@ def run_live_asr(
     on_partial: Callable[[str], None] = lambda _: None,
     on_pause: Callable[[str], None] | None = None,
     on_boundary: Callable[[float], None] = lambda _: None,
+    on_hold: Callable[[float], None] = lambda _: None,
     on_state: Callable[[str, str], None] = lambda *_: None,
     stop_event: Event | None = None,
     audio_source_factory: Callable[[int, Callable[[object], None]], object] = SoundDeviceAudioSource,
@@ -296,6 +297,7 @@ def run_live_asr(
                     if release_at is not None:
                         finish_release()
                     pressed, cancelled = True, False
+                    on_hold(captured_at)
                     on_state('listening', 'Listening — release Right Option to finish')
                     for block in preroll:
                         feed(block, captured_at, allow_pause=False)

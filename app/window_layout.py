@@ -27,7 +27,7 @@ def layout_steps(goal):
     return steps
 
 
-def visible_frames():
+def visible_frames(*, inset_bottom=False):
     """Convert bottom-left AppKit coordinates to top-left Accessibility points."""
 
     screens = NSScreen.screens()
@@ -37,14 +37,16 @@ def visible_frames():
     frames = []
     for screen in screens:
         (x, y), (width, height) = screen.visibleFrame()
-        frames.append((x, top - y - height, width, height))
+        # AX sizing keeps one point clear above a bottom Dock.
+        inset = int(inset_bottom and y > screen.frame().origin.y)
+        frames.append((x, top - y - height, width, height - inset))
     return frames
 
 
 def destination(frame, command, paired):
     """Keep pairs on the primary display. A single window uses its current display."""
 
-    frames = visible_frames()
+    frames = visible_frames(inset_bottom=command != 'other_screen')
     if not frames:
         return None
     x, y, w, h = frame

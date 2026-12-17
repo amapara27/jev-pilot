@@ -20,7 +20,7 @@ from Foundation import NSBundle, NSClassFromString
 import Quartz
 from typesafe_sdk import Choice, RetryPolicy, TypeSafeClient, TypeSafeError
 
-from .config import KEY_NAME, ConfigurationError, api_key_locations, load_api_key, save_api_key, user_key_file
+from .config import user_data_directory, KEY_NAME, ConfigurationError, api_key_locations, load_api_key, save_api_key, user_key_file
 from .speech_model import DEFAULT_MODEL, DEFAULT_REVISION
 from .speech_runtime import AudioInputError, SoundDeviceAudioSource
 
@@ -43,6 +43,11 @@ def run_setup(output: TextIO = sys.stdout, *, check: bool = False) -> int:
         if check:
             left = _check(say, app)
         else:
+            directory = user_data_directory()
+            if directory.is_symlink():
+                raise ConfigurationError("Use a private directory for Jev Pilot settings.")
+            if directory.exists():
+                directory.chmod(0o700)
             say("Setting up Jev Pilot. Finished steps are skipped, and Control-C stops at any time.")
             # A list, not `or`: one unfinished step must not stop the later ones.
             left = [item for item in (

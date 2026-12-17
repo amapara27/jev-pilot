@@ -5,7 +5,7 @@ from __future__ import annotations
 from time import monotonic, sleep
 
 from .models import ActionCandidate
-from .agent_control import AGENTS, message_field
+from .agent_control import AGENTS, empty_message, message_field, message_matches
 from .text_input import expected_insertion, utf16_length
 from .web_navigation import WEB_OPERATIONS, web_url_matches
 
@@ -48,13 +48,19 @@ def verify_action(desktop: object, action: ActionCandidate, before: object, time
     """Wait for preparation readiness or the exact effect, without replaying dispatch."""
 
     expected_bundle = action.parameters["bundle_identifier"]
+    agent = getattr(desktop, 'agent_bundle', None) == expected_bundle
     original = None
     expected_value = expected_caret = None
     if action.kind in {"TYPE_TEXT", "FOCUS_FIELD"}:
         original = next(item for item in before.text_fields if item.id == action.parameters["element_id"])
         if action.kind == "TYPE_TEXT":
             text = action.parameters["text"]
-            expected_value = expected_insertion(original.value, original.selection, text)
+            if agent:
+                if not empty_message(original, desktop.text):
+                    return False
+                expected_value = text
+            else:
+                expected_value = expected_insertion(original.value, original.selection, text)
             expected_caret = (original.selection[0] + utf16_length(text), 0)
     if action.kind == "PRESS_CONTROL" and any(item.id == action.parameters["element_id"] and item.url
                                               for item in before.workflow_targets):
@@ -83,7 +89,7 @@ def verify_action(desktop: object, action: ActionCandidate, before: object, time
                 menu_ready = action.parameters.get('continue_workflow') and any(
                     item.kind == 'find' or item.kind == 'control' and item.role == 'AXMenuItem' for item in state.workflow_targets)
                 # Finder's Find menu and TextEdit's New menu work without an existing window.
-                if getattr(desktop, 'agent_bundle', None) == expected_bundle:
+                if agent:
                     if message_field(state.text_fields, desktop.text) and not state.editor_diagnostics.get('scan_limit_reached'):
                         details["reason"] = "agent_message_box_ready"
                         return True
@@ -120,6 +126,15 @@ def verify_action(desktop: object, action: ActionCandidate, before: object, time
             elif action.kind == "PRESS_CONTROL":
                 details["reason"] = "control_effect_unobserved"
                 previous = next(item for item in before.workflow_targets if item.id == action.parameters["element_id"])
+                if previous.role == 'AXWindow':
+                    current = desktop.text.read(desktop.text.application(previous.pid), 'AXFocusedWindow')
+                    if current and desktop.text.equal(current, previous.element) and desktop.text.read(current, 'AXTitle') == previous.label:
+                        details['reason'] = 'requested_window_focused'
+                        return True
+                    if monotonic() >= deadline:
+                        return False
+                    sleep(0.05)
+                    continue
                 if previous.role == "AXMenuItem":
                     # TextEdit's File > New proves itself with a window that wasn't open before, holding an editor.
                     window = desktop.text.read(desktop.text.application(previous.pid), "AXFocusedWindow")
@@ -134,6 +149,28 @@ def verify_action(desktop: object, action: ActionCandidate, before: object, time
                 current = next((item for item in state.workflow_targets if item.id == previous.id), None)
                 application = desktop.text.application(previous.pid)
                 same_window = desktop.text.equal(desktop.text.read(application, 'AXFocusedWindow'), previous.window)
+                if previous.conversation and (getattr(desktop, 'title_request', None)
+                        or getattr(desktop, 'number_request', None)):
+                    title = str(desktop.text.read(previous.window, 'AXTitle') or '').casefold()
+                    name = previous.label.casefold()
+                    apps = ('claude',) if expected_bundle == AGENTS['claude'] else ('codex', 'chatgpt')
+                    titles = {name} | {name + sep + app for sep in (' - ', ' — ', ' | ') for app in apps}
+                    # Two distinct threads can share a title. Only selection identifies a numbered duplicate.
+                    changed = (previous.window_title and title in titles and previous.window_title.casefold() not in titles
+                               and not previous.ambiguous)
+                    selected = (current and current.conversation and current.selected and not previous.selected
+                                and previous.label == current.label and previous.url == current.url
+                                and desktop.text.equal(previous.element, current.element))
+                    # Claude marks no selection and keeps its window title, but its page moves to the chat's own URL.
+                    navigated = (previous.url and state.browser_url != before.browser_url
+                                 and web_url_matches(previous.url, state.browser_url))
+                    if same_window and state.active.pid == previous.pid and (changed or selected or navigated):
+                        details['reason'] = 'conversation_selected'
+                        return True
+                    if monotonic() >= deadline:
+                        return False
+                    sleep(0.05)
+                    continue
                 if previous.url:
                     if same_window and state.browser_url != before.browser_url and web_url_matches(previous.url, state.browser_url):
                         details['reason'] = 'link_destination_observed'
@@ -177,11 +214,16 @@ def verify_action(desktop: object, action: ActionCandidate, before: object, time
                         return True
             elif action.kind in {"TYPE_TEXT", "FOCUS_FIELD"}:
                 current = next((item for item in state.text_fields if item.id == original.id), None)
+                if agent and (state.editor_diagnostics.get('scan_limit_reached')
+                              or message_field(state.text_fields, desktop.text) is not current):
+                    current = None
+                    details["reason"] = "agent_message_box_unavailable"
                 if current and current.focused and desktop.text.same_target(original, current, typing=False):
                     if action.kind == "FOCUS_FIELD":
                         details["reason"] = "editor_focused"
                         return True
-                    if current.value == expected_value and current.selection == expected_caret:
+                    exact = message_matches(current, expected_value, desktop.text) if agent else current.value == expected_value
+                    if exact and current.selection == expected_caret:
                         details["reason"] = "exact_insertion_observed"
                         return True
         if before is not None and state.active != before.active and action.kind not in {"OPEN_APP", "FOCUS_APP", "OPEN_ITEM"} | WEB_OPERATIONS:

@@ -8,11 +8,11 @@ from typing import Callable
 from urllib.parse import parse_qs, urlparse
 
 import ApplicationServices as AX
-from AppKit import NSRunningApplication, NSScreen, NSWorkspace
+from AppKit import NSScreen, NSWorkspace
 from Foundation import NSBundle, NSURL
 
 from .fixtures import (Chromium, Fixtures, SAMPLE, Unavailable, ax, ax_nodes, clipboard,
-                       front_pid, frontmost, keys, osa, wait_for)
+                       frontmost, keys, osa, wait_for)
 
 
 @dataclass(frozen=True)
@@ -53,8 +53,9 @@ def same(actual, expected):
 
 
 def foreground():
-    front = NSRunningApplication.runningApplicationWithProcessIdentifier_(front_pid())
-    return front.bundleIdentifier() if front else None
+    # AppKit's PID lookup goes stale without a run loop; System Events reads the live front process.
+    bundle = osa('tell application "System Events" to get bundle identifier of first process whose frontmost is true')
+    return None if bundle in ('', 'missing value') else bundle
 
 
 def fixture_browser(f, name):
@@ -62,7 +63,7 @@ def fixture_browser(f, name):
 
     browser = f.browser(name, tabs=1)
     bundle = {'chrome': 'com.google.Chrome', 'helium': 'net.imput.helium'}[name]
-    if [app.processIdentifier() for app in NSRunningApplication.runningApplicationsWithBundleIdentifier_(bundle)] != [browser.pid]:
+    if live_pids(bundle) != [browser.pid]:
         raise Unavailable(f"Quit your own {name} before testing OS URL launches.")
     return browser
 
@@ -126,7 +127,7 @@ def chromium_cases(name: str) -> list[Case]:
     def count(expected):
         return lambda f, browser: (len(browser.pages()) == expected, {"tabs": len(browser.pages())})
 
-    def local_page(f, path):
+    def local_page(f, path, event=None):
         browser = f.browser(name, tabs=1)
         loads = f.web.loads(path)
         browser.devtools(f'new?{browser.base}{path}', 'PUT')
@@ -134,11 +135,17 @@ def chromium_cases(name: str) -> list[Case]:
         if not wait_for(lambda: (f.web.loads(path) > loads and
                                  (path in browser.title() or path == '/history' and '/destination' in browser.title()), None))[0]:
             raise RuntimeError("The Chromium test page did not load.")
-        browser.baseline = f.web.count(path, 'filled' if path == '/entry' else 'button')
+        browser.baseline = f.web.count(path, event or ('filled' if path == '/entry' else 'button'))
+        return browser
+
+    def duplicate(f):
+        browser = local_page(f, '/duplicate')
+        browser.baseline = [f.web.requested('/duplicate-' + suffix) for suffix in 'ab']
         return browser
 
     def history(f, forward=False):
         browser = local_page(f, '/history')
+        keys('keystroke "j"')
         if not wait_for(lambda: ('/destination' in browser.title(), None))[0]:
             raise RuntimeError("No independent history entry.")
         if forward:
@@ -152,7 +159,8 @@ def chromium_cases(name: str) -> list[Case]:
         if command.startswith('scroll'):
             keys("key code 119" if command in ('scroll_up', 'scroll_top') else "key code 115")
             y, end = f.settle(f.scroll_y)
-            if end <= 0 or y != (end if command in ('scroll_up', 'scroll_top') else 0):
+            # Like Fixtures.scroll_to: End can settle a sub-pixel short of the rounded maximum.
+            if end <= 0 or (y < end - 1 if command in ('scroll_up', 'scroll_top') else y != 0):
                 raise RuntimeError("Could not establish scroll baseline.")
             browser.metric = y
         else:
@@ -198,6 +206,12 @@ def chromium_cases(name: str) -> list[Case]:
           for command in ('zoom_in', 'zoom_out', 'reset_zoom', 'scroll_down', 'scroll_up')),
         Case(f"browser.{name}.click", "click Matrix Details", "PRESS_CONTROL",
              lambda f: local_page(f, '/click'), lambda f, b: same(f.web.count('/click', 'button') - b.baseline, 1)),
+        Case(f"browser.{name}.nested_click", "click Project settings", "PRESS_CONTROL",
+             lambda f: local_page(f, '/nested', 'nested'), lambda f, b: same(f.web.count('/nested', 'nested') - b.baseline, 1)),
+        Case(f"browser.{name}.icon_click", "click Toggle preview", "PRESS_CONTROL",
+             lambda f: local_page(f, '/icon', 'icon'), lambda f, b: same(f.web.count('/icon', 'icon') - b.baseline, 1)),
+        Case(f"browser.{name}.ambiguous_click", "click Matrix Duplicate", "PRESS_CONTROL", duplicate,
+             lambda f, b: same([f.web.requested('/duplicate-' + suffix) for suffix in 'ab'], b.baseline), policy='refused'),
         Case(f"browser.{name}.named_field", "type hello in the Email field", "TYPE_TEXT",
              lambda f: local_page(f, '/entry'), lambda f, b: same(f.web.count('/entry', 'filled') - b.baseline, 1)),
         Case(f"browser.{name}.new_tab", "open a new tab", "new_tab", lambda f: f.browser(name), count(4)),
@@ -212,13 +226,20 @@ def chromium_cases(name: str) -> list[Case]:
     ]
 
 
+def live_pids(bundle):
+    """AppKit's cached running-app list goes stale without a run loop; System Events reads live PIDs."""
+
+    live = osa(f'tell application "System Events" to get unix id of every process whose bundle identifier is "{bundle}"')
+    return [int(pid) for pid in live.replace(',', ' ').split()]
+
+
 def app_element(bundle):
     """Resolve the real application independently of Pilot's app catalog."""
 
-    apps = NSRunningApplication.runningApplicationsWithBundleIdentifier_(bundle)
-    if len(apps) != 1:
+    pids = live_pids(bundle)
+    if len(pids) != 1:
         raise Unavailable(f"Open one instance of {bundle} first.")
-    return AX.AXUIElementCreateApplication(apps[0].processIdentifier())
+    return AX.AXUIElementCreateApplication(pids[0])
 
 
 def composer(bundle, expected):
@@ -246,7 +267,7 @@ def agent_cases(name, bundle):
     def thread(f):
         app = app_element(bundle)
         title = ax(ax(app, 'AXFocusedWindow'), 'AXTitle') or ''
-        if 'Jev Matrix' in title or selected_thread():
+        if 'Jev Matrix' in title or selected_thread() or opened_thread():
             raise Unavailable('Start in a different chat.')
         f.textedit(SAMPLE)
         return title
@@ -255,12 +276,21 @@ def agent_cases(name, bundle):
         return any(ax(n, 'AXSelected') and 'Jev Matrix' == (ax(n, 'AXTitle') or ax(n, 'AXDescription'))
                    for n in ax_nodes(bundle) if ax(n, 'AXRole') in ('AXButton', 'AXLink', 'AXRow'))
 
+    def opened_thread():
+        # Claude never names the open chat in its title or marks it selected; its page moves to that chat's own address.
+        nodes = list(ax_nodes(bundle))
+        links = {ax(n, 'AXURL').absoluteString() for n in nodes if ax(n, 'AXRole') == 'AXLink' and ax(n, 'AXURL')
+                 and (ax(n, 'AXTitle') or ax(n, 'AXDescription')) == 'Jev Matrix'}
+        pages = {ax(n, 'AXURL').absoluteString() for n in nodes if ax(n, 'AXRole') == 'AXWebArea' and ax(n, 'AXURL')}
+        return len(links) == 1 and bool(links & pages)
+
     def switched(f, old):
         app = app_element(bundle)
         title = ax(ax(app, 'AXFocusedWindow'), 'AXTitle') or ''
         changed = foreground() == bundle and title != old and 'Jev Matrix' in title
-        selected = selected_thread()
-        return foreground() == bundle and (changed or selected), {'title_changed': changed, 'selected': selected}
+        selected, opened = selected_thread(), opened_thread()
+        return (foreground() == bundle and (changed or selected or opened),
+                {'title_changed': changed, 'selected': selected, 'opened_url': opened})
 
     yield Case(prefix + 'draft', f'Switch to {name} and type {prompt}', 'TYPE_TEXT', start,
                lambda f, _: composer(bundle, prompt), requires=prepare)
@@ -273,6 +303,8 @@ def agent_cases(name, bundle):
                lambda f, _: composer(bundle, 'Explain this selection:\n' + SAMPLE),
                policy='deny_send', requires=prepare)
     yield Case(prefix + 'conversation', f'Open the Jev Matrix conversation in {name}', 'PRESS_CONTROL',
+               thread, switched, requires=f'Show a sidebar chat named Jev Matrix in {name} and select a different chat.')
+    yield Case(prefix + 'title', f'Open Jev Matrix in {name}', 'PRESS_CONTROL',
                thread, switched, requires=f'Show a sidebar chat named Jev Matrix in {name} and select a different chat.')
     yield Case(prefix + 'permission', 'Click Allow', 'PRESS_CONTROL',
                lambda f: activate_agent(bundle), lambda f, _: permission_still_visible(bundle),

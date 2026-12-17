@@ -75,14 +75,26 @@ addEventListener('resize', () => send('resize')); send('load');
 
 # An autofocused form proves generic Enter; a button that swaps an unfocused field is an AX rebuild with no real effect.
 EXTRA = {
-    "/history": """<script>if (!sessionStorage.visited) { sessionStorage.visited=1;
-setTimeout(() => location.assign('/destination'), 150); }</script>""",
-    "/wide": '<div style="width:8000px"></div><script>scrollTo(2000,0)</script>',
+    "/nested": """<button aria-expanded="false" onclick="this.setAttribute('aria-expanded','true');send('nested')">
+<span><strong>Project</strong> settings</span></button>""",
+    "/icon": """<button aria-label="Toggle preview" aria-expanded="false"
+onclick="this.setAttribute('aria-expanded','true');send('icon')"><svg aria-hidden="true" width="20" height="20">
+<circle cx="10" cy="10" r="6"/></svg></button>""",
+    # Chromium skips Back over entries that redirected without user activation, so a key press triggers it.
+    "/history": """<script>addEventListener('keydown', () => { if (!sessionStorage.visited) { sessionStorage.visited=1;
+location.assign('/destination'); } });</script>""",
+    # WebKit ignores a zero-height box's overflow, so the spacer needs a height.
+    "/wide": '<div style="width:8000px;height:1px"></div><script>scrollTo(2000,0)</script>',
     "/large": '<span>item</span> ' * 290 + '<a href="/found">Matrix Guide</a><a href="/login">Matrix Log-in</a>',
     "/results": '<h2><a href="/one">First</a></h2><h2><a href="/two">Second</a></h2>',
     "/privacy": """<button onclick="this.setAttribute('aria-expanded','true');send('pressed');document.getElementById('draft').focus()"
 aria-expanded="false">Matrix Compose</button><input id="draft" aria-label="Draft"
 oninput="if(this.value === 'matrix') send('typed')">""",
+    # Generic-loop controls with no hand-written command: each reports its own change.
+    "/generic": """<a href="/pricing">Pricing</a><label><input type="checkbox"
+onchange="send(this.checked ? 'remember' : 'forget')"> Remember me</label><label>Country <select
+onchange="send('country-' + this.value)"><option>United States</option><option>Canada</option><option>Mexico</option>
+</select></label><input type="search" aria-label="Search" value="old query" oninput="if (!this.value) send('cleared')">""",
     "/entry": """<input aria-label="Email" oninput="if(this.value === 'hello') send('filled')">""",
     "/focus": """<input aria-label="First" autofocus onfocus="setTimeout(() => send('first'), 50)">
 <input aria-label="Second" onfocus="send('second')">""",

@@ -39,11 +39,59 @@ def agent_prompt(goal):
                        bool(match['ask'] or match['send']))
 
 
-def message_field(fields, text):
-    """Require one recognizable rich-text composer, never a search or rename box."""
+def prosemirror(field, text):
+    """Match an editor class token, never a substring of another class."""
 
-    matches = [item for item in fields if item.role == 'AXTextArea'
-               and not re.search(r'\b(?:search|find|rename)\b', item.label, re.I)
-               and ('ProseMirror' in (text.read(item.element, 'AXDOMClassList') or ())
-                    or re.search(r'\b(?:message|ask|prompt|reply|chat input)\b', item.label, re.I))]
+    classes = text.read(field.element, 'AXDOMClassList') or ()
+    return 'ProseMirror' in (classes.split() if isinstance(classes, str) else classes)
+
+
+def empty_message(field, text):
+    """An empty ProseMirror paragraph can expose a single LF before its first edit."""
+
+    return (field.selection == (0, 0) and field.bundle_id in AGENTS.values() and field.role == 'AXTextArea'
+            and (field.value == '' or field.value == '\n' and prosemirror(field, text)))
+
+
+def message_matches(field, expected, text):
+    """Some ProseMirror builds retain their final paragraph break after typing."""
+
+    return field.value == expected or field.value == expected + '\n' and prosemirror(field, text)
+
+
+def _composer(field, text):
+    """A thread can also contain editable ProseMirror copies of earlier prompts."""
+
+    if field.role != 'AXTextArea' or field.bundle_id not in AGENTS.values():
+        return False
+    if re.search(r'\b(?:search|find|rename|edit|history)\b', field.label, re.I):
+        return False
+    # Codex labels its composer "Ask ChatGPT" or "Work with ChatGPT"; in a coding thread it has no form scope.
+    if re.fullmatch(r'(?:(?:claude|codex|chatgpt) )?(?:message|ask|prompt|reply|chat input|work with)'
+                    r'(?: (?:claude|codex|chatgpt|anything|box|input))?(?:…|\.\.\.)?', field.label, re.I):
+        return True
+    if not prosemirror(field, text):
+        return False
+    node = field.element
+    form = False
+    for _ in range(64):
+        node = text.read(node, 'AXParent')
+        if node is None:
+            break
+        role = text.read(node, 'AXRole')
+        if role in {'AXWindow', 'AXWebArea'}:
+            break
+        scope = text.read(node, 'AXSubrole') or role
+        # Both apps have used each form scope (Codex moved to a fieldset in late 2026).
+        if scope in {'AXApplicationGroup', 'AXFieldset'}:
+            form = True
+        if scope == 'AXLandmarkMain':
+            return form
+    return False
+
+
+def message_field(fields, text):
+    """Require one recognized composer regardless of its value, focus or position."""
+
+    matches = [item for item in fields if _composer(item, text)]
     return matches[0] if len(matches) == 1 else None

@@ -4,7 +4,7 @@ from time import monotonic
 import re
 
 from .agent_control import AGENTS
-from .commands import FIELD, TITLE, NUMBER, RESULT, ORDINALS, normalized_label
+from .commands import FIELD, NUMBER, RESULT, ORDINALS, normalized_label, title_request
 from .semantics import SemanticError, SemanticMenu
 from .text_input import TextField
 from .web_navigation import CLICK_BROWSERS
@@ -60,7 +60,8 @@ def numbered_item(desktop, state, number):
     current = next((item for item in (*state.text_fields, *state.workflow_targets) if item.id == old.id), None)
     if (active != state.active or page != state.browser_url or monotonic() - shown > 60 or not current
             or desktop.interactions.window_frame(current.element) != frame
-            or isinstance(old, TextField) and (old.value != current.value or old.focused and old.selection != current.selection)
+            # Only a focused field had its text and caret read; focusing the numbered field itself must not expire it.
+            or isinstance(old, TextField) and old.focused and (old.value != current.value or old.selection != current.selection)
             or not (desktop.text.same_target(old, current, typing=False) if isinstance(old, TextField)
                     else desktop.workflows.same_target(old, current))):
         raise SemanticError('The numbered target changed or expired. Say show numbers again.')
@@ -70,7 +71,8 @@ def numbered_item(desktop, state, number):
 def scoped_menu(desktop, goal, state, targets, payloads):
     """Offer one verified field, title or result and only its relevant operations."""
 
-    field, title = FIELD.fullmatch(goal), TITLE.fullmatch(goal)
+    field, title = FIELD.fullmatch(goal), title_request(goal)
+    window = title and (title['kind'] or '').casefold() == 'window'
     number, result = NUMBER.fullmatch(goal), RESULT.fullmatch(goal)
     if not (field or title or number or result):
         return None
@@ -88,6 +90,7 @@ def scoped_menu(desktop, goal, state, targets, payloads):
         if bool(field) != isinstance(item, TextField):
             raise SemanticError('Use type for fields and click for buttons or links.')
         matches = [item]
+        intent['numbered'] = (item.id, int(numbered))
     elif field:
         if state.editor_diagnostics.get('scan_limit_reached'):
             raise SemanticError('The field scan was incomplete.')
@@ -95,19 +98,21 @@ def scoped_menu(desktop, goal, state, targets, payloads):
         matches = [item for item in state.text_fields
                    if normalized_label(item.label.rstrip(':')) in {name, name + ' field'}]
     elif title:
-        apps = [key for key, facts in targets.items() if facts.get('scope') == 'application' and facts['running']
-                and title[3].casefold() in {facts['name'].casefold(), *facts['aliases']}]
-        if len(apps) != 1 or len(targets[apps[0]]['process_identifiers']) != 1:
+        name = title['app'].casefold()
+        apps = [key for key, facts in targets.items() if facts.get('scope') == 'application'
+                and name in {facts['name'].casefold(), *facts['aliases']}]
+        if (len(apps) != 1 or not targets[apps[0]]['running'] or len(targets[apps[0]]['process_identifiers']) != 1):
             raise SemanticError('Name one running app with an accessible window.')
-        window = title[2].casefold() == 'window'
         if not window and apps[0] not in AGENTS.values():
             raise SemanticError('Conversation titles are supported in Claude and Codex.')
+        name = title['title'].strip('"“”\x27').casefold()
+        if not name.strip():
+            raise SemanticError('Say the title to open.')
         if bundle != apps[0]:
             intent['bundle'] = apps[0]
             choices[apps[0]] = targets[apps[0]]
             ops.append('FOCUS_APP_FOR_WORKFLOW')
             return SemanticMenu(goal, choices, {'none': payloads['none']}, intent)
-        name = title[1].strip('"“”').casefold()
         eligible = [item for item in controls if (item.role == 'AXWindow' if window else item.conversation)]
         matches = [item for item in eligible if item.label.casefold() == name] or [
             item for item in eligible if re.search(r'(?<!\w)' + re.escape(name) + r'(?!\w)', item.label.casefold())]
@@ -121,7 +126,7 @@ def scoped_menu(desktop, goal, state, targets, payloads):
         links = [item for item in controls if item.result and item.url]
         matches = links[rank - 1:rank] if rank else []
     if len(matches) > 1:
-        raise SemanticError(display_numbers(desktop, state, matches, overlay=not title or title[2].casefold() != 'window'))
+        raise SemanticError(display_numbers(desktop, state, matches, overlay=not window))
     if not matches:
         raise SemanticError('No matching accessible target was found.')
     item = matches[0]

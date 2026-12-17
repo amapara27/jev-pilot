@@ -10,8 +10,9 @@ from AppKit import NSPasteboard, NSPasteboardTypeString
 from Quartz import kCGEventFlagMaskShift
 
 from .commands import FIELD, TITLE, RESULT, text_edit
-from .agent_control import AGENTS, agent_prompt
+from .agent_control import AGENTS, agent_prompt, empty_message, message_field
 from .window_layout import LAYOUT_COMMANDS, destination, layout_steps
+from .web_navigation import CHROMIUM_CLICK_BROWSERS
 from .text_input import MAX_VALUE_CHARACTERS, TextInputError, expected_insertion, native_true, utf16_length
 
 
@@ -47,7 +48,8 @@ PATTERNS = [
     ('new_paragraph', r'new\s+paragraph'),
     ('reopen_tab', r'reopen\s+(?:the\s+)?(?:last\s+)?(?:closed\s+)?tab'),
     ('close_tab', r'close\s+(?:(?:this|the|current)\s+)?tab'),
-    ('new_tab', r'(?:open\s+)?(?:a\s+)?new\s+tab'),
+    # "open Pricing in a new tab" names a link to open, not an empty tab.
+    ('new_tab', r'(?<!in\s)(?<!in\sa\s)(?:open\s+)?(?:a\s+)?new\s+tab'),
     ('next_tab', r'(?:(?:go|switch)\s+to\s+)?(?:the\s+)?next\s+tab'),
     ('previous_tab', r'(?:(?:go\s+back|go|switch)\s+to\s+)?(?:the\s+)?previous\s+tab'),
     ('select_tab', r'(?:switch\s+(?:to|the)|(?:click|select)(?:\s+on)?)\s+(?:the\s+)?(?!next\b|previous\b).+?\s+tab'),
@@ -55,7 +57,8 @@ PATTERNS = [
     ('address_bar', r'(?:focus|select)\s+(?:the\s+)?address\s+bar'),
     ('zoom_in', r'zoom\s+in'), ('zoom_out', r'zoom\s+out'),
     ('reset_zoom', r'reset\s+zoom'), ('reload', r'(?:reload|refresh)(?:\s+(?:this|the)\s+page)?'),
-    ('find', r'(?:find\s+(?:on|in)\s+(?:this|the)\s+page|open\s+(?:the\s+)?find)'),
+    # "find pricing on this page" opens Find; its words are typed into the find field.
+    ('find', r'(?:find\s+(?:on|in)\s+(?:this|the)\s+page|find(?=\s+(?:\S+\s+){1,6}?(?:on|in)\s+(?:this|the)\s+page)|open\s+(?:the\s+)?find)'),
     ('copy', r'copy'), ('cut', r'cut'), ('paste', r'paste'), ('undo', r'undo'), ('redo', r'redo'),
     ('escape', r'(?:press|hit)\s+(?:the\s+)?escape(?:\s+key)?'),
     ('shift_tab', r'(?:press|hit)\s+shift\s+tab'), ('tab', r'(?:press|hit)\s+tab'),
@@ -81,7 +84,7 @@ def command_actions(goal, *, with_positions=False):
     if placements:
         return [(goal.casefold().index(name), command) if with_positions else command for name, command in placements]
     masked = re.sub(QUOTES, lambda m: ' ' * len(m.group()), goal)
-    literal = re.search(r'\b(?:type|write|dictate|insert|google|search|find(?!\s+(?:on|in)\s+(?:this|the)\s+page)|locate)\s+', masked, re.I)
+    literal = re.search(r'\b(?:type|write|dictate|insert|google|search|find(?!\s+(?:\S+\s+){0,6}?(?:on|in)\s+(?:this|the)\s+page)|locate)\s+', masked, re.I)
     if literal:
         tail = masked[literal.end():]
         # shortcut: unquoted command tails need an explicit connector; quote literal tails.
@@ -134,7 +137,7 @@ class InteractionTarget:
     window: object = field(compare=False, repr=False)
     focused: object = field(compare=False, repr=False)
     editor: object = field(default=None, compare=False, repr=False)
-    bar: object = field(default=None, compare=False, repr=False)
+    bar: object = field(default=None, compare=False, repr=False)  # AXScrollBar, or Chromium's static-text marker
     value: float | None = None
     minimum: float = 0
     maximum: float = 1
@@ -157,6 +160,7 @@ class InteractionTarget:
     replacement: str = ''
     frame: tuple | None = None
     destination: tuple | None = None
+    keys: tuple = ()  # Chromium scrolls by key presses: it exposes no scrollbar or offset
 
     def provider_target(self):
         """Expose command capabilities without native handles or document values."""
@@ -207,6 +211,9 @@ class NativeInteractions:
         # Page widgets can expose the same tab/zoom roles as browser controls.
         # Page titles appear as items of the History, Tab and Window menus, so a command counts only in its own menu.
         queue = deque((node, False, None) for node in ([menu, window] if branches else [window]))
+        # The message box already has an exact editor baseline. Enter needs no menu or history scan.
+        if state.active.bundle_id in AGENTS.values() and set(commands) == {'enter'}:
+            queue.clear()
         deferred = deque()
         deadline = monotonic() + 0.5
         text.scan_deadline = deadline
@@ -248,7 +255,9 @@ class NativeInteractions:
                 if isinstance(enabled, (bool, int)):
                     reset_zoom_enabled = native_true(enabled)
             enabled_error, enabled = ax.AXUIElementCopyAttributeValue(node, 'AXEnabled', None) if role == 'AXMenuItem' else (0, False)
-            if role == 'AXMenuItem' and (enabled_error == -25205 or enabled_error == 0 and native_true(enabled)):
+            # A submenu parent (Safari's Edit > Find) only opens its submenu; the command is its leaf (Find…).
+            if (role == 'AXMenuItem' and (enabled_error == -25205 or enabled_error == 0 and native_true(enabled))
+                    and not text.read(node, 'AXChildren')):
                 error, actions = ax.AXUIElementCopyActionNames(node, None)
                 if error == 0 and 'AXPress' in (actions or ()):
                     for command, labels in MENU_LABELS.items():
@@ -426,6 +435,15 @@ class NativeInteractions:
                                 add('scroll_' + direction + suffix, area, bar=bar, value=value, minimum=minimum, maximum=maximum, extent=extent, area_label=label)
                         if direction in {'up', 'down'}:
                             add('scroll_top' if direction == 'up' else 'scroll_bottom', area, bar=bar, value=value, minimum=minimum, maximum=maximum, extent=extent, area_label=label)
+        # Chromium has no AX scroll position; arrow/page keys on a focused page move it, and page text proves it.
+        if (state.active.bundle_id in CHROMIUM_CLICK_BROWSERS and len(pages) == 1
+                and focused is not None and text.equal(focused, pages[0])):
+            marker = next(((node, top) for node, _, _ in samples if text.read(node, 'AXRole') == 'AXStaticText'
+                           and (top := self.text_top(pages[0], node)) is not None), None)
+            for direction, (arrow, page) in {'up': (126, 116), 'down': (125, 121)}.items():
+                for suffix, keys in {'': (arrow,) * 5, '_small': (arrow,), '_large': (page,)}.items():
+                    if marker:
+                        add('scroll_' + direction + suffix, pages[0], keys=keys, bar=marker[0], value=marker[1], area_label='Web page')
         self.previous = tuple(candidates)
         return self.previous
 
@@ -468,6 +486,17 @@ class NativeInteractions:
         bars = [node for node in list(self.text.read(area, 'AXChildren') or ())[:64]
                 if self.text.read(node, 'AXRole') == 'AXScrollBar' and self.text.read(node, 'AXOrientation') == orientation]
         return bars[0] if len(bars) == 1 else None
+
+    def text_top(self, page, node):
+        """Chromium clamps off-screen AXPosition to the viewport; text bounds keep the real page offset."""
+
+        ax = self.text.ax
+        error, span = ax.AXUIElementCopyParameterizedAttributeValue(page, 'AXTextMarkerRangeForUIElement', node, None)
+        if error or span is None:
+            return None
+        error, rect = ax.AXUIElementCopyParameterizedAttributeValue(page, 'AXBoundsForTextMarkerRange', span, None)
+        valid, bounds = ax.AXValueGetValue(rect, ax.kAXValueCGRectType, None) if not error and rect is not None else (False, None)
+        return float(bounds[0][1]) if valid and math.isfinite(bounds[0][1]) else None
 
     def geometry(self, node, attribute, kind):
         """Decode native CGPoint/CGSize without guessing a target position."""
@@ -559,6 +588,16 @@ class NativeInteractions:
             if error != 0:
                 raise TextInputError('The text selection setter failed; it was not retried.', effect_sent=True)
             return
+        if target.keys:
+            if not q.CGPreflightPostEventAccess():
+                raise TextInputError('macOS denied event-posting permission.')
+            for index, code in enumerate(target.keys):
+                events = [q.CGEventCreateKeyboardEvent(None, code, down) for down in (True, False)]
+                if any(event is None for event in events) or not guard():
+                    raise TextInputError('The foreground or focus changed before scrolling.', effect_sent=index > 0)
+                for event in events:
+                    q.CGEventPostToPid(target.pid, event)
+            return
         if command.startswith('scroll_'):
             if command in {'scroll_top', 'scroll_bottom'}:
                 position = target.minimum if command == 'scroll_top' else target.maximum
@@ -611,6 +650,10 @@ class NativeInteractions:
             application = self.text.application(target.pid)
             if not self.text.equal(self.text.read(application, 'AXFocusedWindow'), target.window):
                 return False
+            if target.keys:
+                # Page text moves opposite to the scroll.
+                top = self.text_top(target.element, target.bar)
+                return top is not None and (top > target.value if target.command.startswith('scroll_up') else top < target.value)
             attribute = 'AXHorizontalScrollBar' if target.command.startswith(('scroll_left', 'scroll_right')) else 'AXVerticalScrollBar'
             current_bar = self.scrollbar(target.element, attribute)
             if current_bar is None or not self.text.equal(current_bar, target.bar):
@@ -627,7 +670,14 @@ class NativeInteractions:
         current = next((item for item in state.text_fields if original and item.id == original.id), None)
         same = current and self.text.same_target(original, current, typing=False) and current.focused
         if target.command == 'enter' and target.bundle in AGENTS.values():
-            return bool(same and original.value and current.value == '' and current.selection == (0, 0))
+            composer = message_field(state.text_fields, self.text)
+            # Codex remounts its composer after a send: accept an empty one in the same window once the typed-into element is gone.
+            ax = self.text.ax
+            replaced = (current is None and composer is not None and composer.pid == original.pid and composer.focused
+                        and self.text.equal(composer.window, original.window)
+                        and ax.AXUIElementCopyAttributeValue(original.element, 'AXRole', None)[0] == ax.kAXErrorInvalidUIElement)
+            return bool((same and composer is current or replaced) and original.value and not original.value.isspace()
+                        and not state.editor_diagnostics.get('scan_limit_reached') and empty_message(composer, self.text))
         if target.edit_range:
             if target.command == 'select_last_sentence':
                 return bool(same and current.value == original.value and current.selection == target.edit_range)

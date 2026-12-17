@@ -3,14 +3,15 @@
 from collections import deque, Counter
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+import re
 from time import monotonic
 from urllib.parse import unquote, urlparse
 
-from Foundation import NSURL
+from Foundation import NSDate, NSRunLoop, NSURL
 
 from .agent_control import AGENT_NODE_LIMIT, AGENTS
 from .text_input import TextInputError, native_true, COLLECTION_ROLES
-from .web_navigation import normalize_web_url
+from .web_navigation import CHROMIUM_CLICK_BROWSERS, CLICK_BROWSERS, normalize_web_url
 
 
 NOTES = "com.apple.Notes"
@@ -61,6 +62,9 @@ class WorkflowTarget:
     sole_selected: bool = False
     expanded: bool | None = None
     web: bool = False
+    result: bool = False
+    conversation: bool = False
+    window_title: str = field(default='', repr=False)
     windows: tuple = field(default=(), compare=False, repr=False)  # open windows before TextEdit's File > New
 
     def provider_target(self):
@@ -96,7 +100,33 @@ class NativeWorkflows:
             current = self.text.read(current, "AXParent")
         return False
 
-    def scan(self, pid, bundle, application, window, *, web_controls=False):
+    def _web_label(self, node):
+        """Read only visible static text inside an otherwise unnamed link or button."""
+
+        text, parts = self.text, []
+        pending = deque([node])
+        remaining = 17
+        while pending:
+            child = pending.popleft()
+            remaining -= 1
+            if child is not node:
+                if not text.safe_ancestry(child) or native_true(text.read(child, 'AXHidden')):
+                    continue
+                role = text.read(child, 'AXRole')
+                if role == 'AXStaticText':
+                    value = text.read(child, 'AXValue')
+                    if isinstance(value, str) and value.strip():
+                        parts.append(value.strip())
+                if role not in {'AXGroup', 'AXHeading', 'AXParagraph'}:
+                    continue
+            children = text.read(child, 'AXChildren') or ()
+            if len(children) + len(pending) > remaining:
+                return ''
+            pending.extendleft(reversed(children))
+        label = ' '.join(parts)
+        return label if len(label) <= 240 else ''
+
+    def scan(self, pid, bundle, application, window, *, web_controls=False, numbering=False, titles=False):
         """Discover exact English menu actions, search fields and visible URL-backed items."""
 
         text, ax = self.text, self.text.ax
@@ -107,9 +137,32 @@ class NativeWorkflows:
         visited, found, selected_notes = [], [], []
         truncated = False
         agent_click = web_controls and bundle in AGENTS.values()
-        limit = AGENT_NODE_LIMIT if agent_click else 256
-        deadline = monotonic() + (2 if agent_click else 1)
+        sidebar_only = agent_click and titles and not numbering
+        web_roles = {'AXButton', 'AXLink'}
+        if sidebar_only and bundle == AGENTS['claude']:
+            web_roles = {'AXLink'}
+        elif agent_click and not titles:
+            web_roles = {'AXButton'}
+        check_renderer = web_controls and bundle in CHROMIUM_CLICK_BROWSERS
+        window_title = str(text.read(window, 'AXTitle') or '')[:240] if agent_click and window is not None else ''
+        limit = AGENT_NODE_LIMIT if agent_click else 2048 if web_controls else 256
+        deadline = monotonic() + (3 if web_controls else 1)
         text.scan_deadline = deadline
+        if titles and window is not None:
+            windows = text.read(application, 'AXWindows') or ()
+            if len(windows) > 64:
+                raise TextInputError('Too many windows to identify the requested title.')
+            for candidate in windows:
+                if not text.safe_ancestry(candidate) or text.read(candidate, 'AXMinimized'):
+                    continue
+                title = text.read(candidate, 'AXTitle')
+                if title and len(title) <= 240 and 'AXRaise' in (ax.AXUIElementCopyActionNames(candidate, None)[1] or ()):
+                    old = next((item for item in self.previous if item.role == 'AXWindow' and item.pid == pid
+                                and text.equal(item.element, candidate)), None)
+                    if not old:
+                        self.next_id += 1
+                    found.append(WorkflowTarget(old.id if old else f'window_{self.next_id}', 'control', pid,
+                                                bundle, str(title)[:240], candidate, window, role='AXWindow'))
         while (queue or deferred) and len(visited) < limit and monotonic() < deadline:
             if not queue:
                 queue, deferred = deferred, deque()
@@ -117,27 +170,49 @@ class NativeWorkflows:
             if node is None or any(text.equal(node, old) for old in visited):
                 continue
             visited.append(node)
-            if not text.safe_ancestry(node):
-                continue
             role = text.read(node, "AXRole")
+            if agent_click:
+                if role in {'AXMenuBar', 'AXStaticText', 'AXTextField', 'AXTextArea'}:
+                    continue
+                if sidebar_only and (text.read(node, 'AXSubrole') == 'AXLandmarkMain'
+                        or 'thread-scroll-container' in (text.read(node, 'AXDOMClassList') or ())):
+                    continue
             in_web = in_web or role == 'AXWebArea'
-            if in_web and not (agent_click or web_controls and bundle == 'com.apple.Safari'):
+            if in_web and not (agent_click or web_controls and bundle in CLICK_BROWSERS):
                 continue
             if web_controls and native_true(text.read(node, 'AXHidden')):
                 continue
-            label = next((str(value) for value in (text.read(node, "AXTitle"), text.read(node, "AXDescription")) if isinstance(value, str) and value), "")[:240]
-            if in_web and not agent_click and role == 'AXLink' and not label:
-                # WebKit often puts a link's accessible name in one static-text child.
-                children = text.read(node, 'AXChildren') or ()
-                labels = [text.read(child, 'AXValue') for child in list(children)[:8]
-                          if text.safe_ancestry(child) and text.read(child, 'AXRole') == 'AXStaticText']
-                label = ' '.join(value for value in labels if isinstance(value, str))[:240]
-            if role == 'AXMenuBarItem' and label.casefold() not in WORKFLOW_MENUS.get(bundle, ()):
-                continue
-            enabled_error, enabled = ax.AXUIElementCopyAttributeValue(node, "AXEnabled", None)
-            error, actions = ax.AXUIElementCopyActionNames(node, None)
-            press = error == 0 and "AXPress" in (actions or ())
-            available = (enabled_error == 0 and native_true(enabled)) or (enabled_error == -25205 and press)
+            browser_page = in_web and not agent_click
+            label = ''
+            press = available = False
+            if not (browser_page or agent_click) or role in web_roles:
+                # Walk web containers by role alone. Check the full ancestry before reading labels or values.
+                if not text.safe_ancestry(node):
+                    continue
+                label = next((str(value) for attr in ('AXTitle', 'AXDescription')
+                              if isinstance(value := text.read(node, attr), str) and value.strip()), '')[:240]
+                if role == 'AXMenuBarItem' and label.casefold() not in WORKFLOW_MENUS.get(bundle, ()):
+                    continue
+                enabled_error, enabled = ax.AXUIElementCopyAttributeValue(node, "AXEnabled", None)
+                error, actions = ax.AXUIElementCopyActionNames(node, None)
+                if browser_page and check_renderer and (enabled_error == -25205 or native_true(enabled)):
+                    # The renderer can publish names before AXPress. Poll only the first enabled control.
+                    check_renderer = False
+                    if error or 'AXPress' not in (actions or ()):
+                        until = min(deadline, monotonic() + 0.5)
+                        while (error or 'AXPress' not in (actions or ())) and monotonic() < until:
+                            NSRunLoop.currentRunLoop().runUntilDate_(NSDate.dateWithTimeIntervalSinceNow_(0.05))
+                            error, actions = ax.AXUIElementCopyActionNames(node, None)
+                        # Refresh ancestry, name and enabled state after waiting.
+                        visited.pop()
+                        queue.appendleft((node, in_web))
+                        continue
+                press = error == 0 and "AXPress" in (actions or ())
+                available = (enabled_error == 0 and native_true(enabled)) or (enabled_error == -25205 and press)
+                if (browser_page or agent_click) and available and press and not label:
+                    label = self._web_label(node)
+                if numbering and not label and role in {'AXButton', 'AXLink'}:
+                    label = 'Unnamed button' if role == 'AXButton' else 'Unnamed link'
             kind, url, identity, value, element = None, None, None, None, node
             if bundle == NOTES and role in {"AXTable", "AXOutline", "AXList"}:
                 rows = list(text.read(node, "AXSelectedRows") or ())[:32]
@@ -148,16 +223,20 @@ class NativeWorkflows:
             if available and press and role in {"AXMenuItem", "AXButton", "AXLink"}:
                 # Menu items are never generic controls: their labels carry history, bookmark and file
                 # titles, and a full menu tree floods Jev's request (152 TextEdit items).
-                if role == "AXButton" and label and not text.read(node, "AXURL") and not text.read(node, "AXFilename"):
+                if not browser_page and role == "AXButton" and label and not text.read(node, "AXURL") and not text.read(node, "AXFilename"):
                     kind = "control"
-                if in_web and not agent_click and role in {'AXLink', 'AXButton'} and label:
+                if browser_page and label and not text.read(node, "AXFilename"):
                     raw_url = text.read(node, 'AXURL')
                     raw_url = raw_url.absoluteString() if hasattr(raw_url, 'absoluteString') else raw_url
                     url = normalize_web_url(raw_url) if raw_url else None
                     if role == 'AXButton' and not raw_url or url:
                         kind = 'control'
-                    else:
-                        kind = None
+                if agent_click and titles and role == 'AXLink' and label and not text.read(node, 'AXFilename'):
+                    destination = text.read(node, 'AXURL')
+                    destination = destination.absoluteString() if hasattr(destination, 'absoluteString') else destination
+                    url = normalize_web_url(destination) if destination else None
+                    if url and (bundle != AGENTS['claude'] or re.fullmatch(r'/chat/[^/]+/?', urlparse(url).path)):
+                        kind = 'control'
                 if bundle == TEXTEDIT and role == "AXMenuItem" and label.casefold() == "new":
                     kind, label = "control", "New Document"
                 elif bundle == NOTES and label.casefold() == "new note":
@@ -199,10 +278,19 @@ class NativeWorkflows:
                 identifier = old.id if old else f"workflow_{self.next_id}"
                 if not old:
                     self.next_id += 1
+                conversation = (agent_click and in_web and kind == 'control'
+                                and (bundle != AGENTS['claude'] or role == 'AXLink')
+                                and self.conversation_control(node))
+                selected = native_true(text.read(element, "AXSelected"))
+                if conversation:
+                    selected |= text.read(element, 'AXARIACurrent') in ('page', 'true')
                 found.append(WorkflowTarget(identifier, kind, pid, bundle, label, element, window,
-                                            native_true(text.read(element, "AXSelected")), url, identity, value, role=role,
+                                            selected, url, identity, value, role=role,
                                             sole_selected=self.sole_selection(element) if kind == "item" else False,
                                             expanded=native_true(text.read(node, "AXExpanded")) if kind == "control" and text.read(node, "AXExpanded") is not None else None,
+                                            conversation=conversation,
+                                            window_title=window_title,
+                                            result=bool(browser_page and role == 'AXLink' and self.result_link(node)),
                                             web=in_web, windows=tuple(text.read(application, "AXWindows") or ()) if new_document else ()))
             # Document text and paragraph children never contribute workflow candidates.
             if role in {"AXTextArea", "AXTextField"}:
@@ -217,7 +305,7 @@ class NativeWorkflows:
             capacity = max(0, limit - len(queue) - len(deferred))
             truncated |= len(children or ()) > capacity
             pending = [(child, in_web) for child in list(children or ())[:capacity]]
-            if role in COLLECTION_ROLES:
+            if role in COLLECTION_ROLES and not browser_page:
                 # Finder's sidebar comes first in the tree and would spend the scan budget before any file.
                 # ponytail: about ten files fit in the 256-node budget; scan name cells only if that's too few.
                 if bundle == FINDER and role == "AXOutline" and label.casefold() != "sidebar":
@@ -226,6 +314,7 @@ class NativeWorkflows:
                     deferred.extend(pending)
             else:
                 queue.extendleft(reversed(pending))
+        truncated |= monotonic() >= deadline
         # Multiple AX representations of the same URL are one item, not duplicate files.
         deduplicated = {}
         for item in found:
@@ -246,6 +335,38 @@ class NativeWorkflows:
                                 query_count=sum(item.kind == 'query' for item in found))
         return self.previous
 
+    def conversation_control(self, node):
+        """Limit title matches to chat navigation, away from message actions."""
+
+        text = self.text
+        # Codex nests a Recents row 8-9 groups below its "Chat history" landmark; the web area still bounds the walk.
+        for _ in range(16):
+            if node is None or text.read(node, 'AXRole') == 'AXWebArea':
+                break
+            if text.read(node, 'AXSubrole') in {'AXLandmarkNavigation', 'AXLandmarkComplementary'}:
+                return True
+            if text.read(node, 'AXRole') in {'AXList', 'AXGroup', 'AXOutline'}:
+                name = text.read(node, 'AXDescription') or text.read(node, 'AXTitle') or ''
+                if re.search(r'\b(chats?|conversations?|threads?|sidebar|history|recents?)\b', str(name), re.I):
+                    return True
+            node = text.read(node, 'AXParent')
+        return False
+
+    def result_link(self, node):
+        """Recognize heading links, excluding ordinary navigation links."""
+
+        text = self.text
+        if any(text.read(child, 'AXRole') == 'AXHeading' for child in list(text.read(node, 'AXChildren') or ())[:12]):
+            return True
+        parent = text.read(node, 'AXParent')
+        for _ in range(4):
+            if parent is None or text.read(parent, 'AXRole') == 'AXWebArea':
+                break
+            if text.read(parent, 'AXRole') == 'AXHeading':
+                return True
+            parent = text.read(parent, 'AXParent')
+        return False
+
     def same_target(self, original, current):
         """Reject changed controls, windows, query baselines, selection or file identity."""
 
@@ -260,7 +381,9 @@ class NativeWorkflows:
         ax = self.text.ax
         if not guard():
             raise TextInputError('The foreground app changed before the workflow; no effect was sent.')
-        if action.kind == "SEARCH":
+        if target.role == 'AXWindow':
+            error = ax.AXUIElementPerformAction(target.element, 'AXRaise')
+        elif action.kind == "SEARCH":
             q = self.text.quartz
             if not q.CGPreflightPostEventAccess() or not self.text.settable(target.element, 'AXFocused'):
                 raise TextInputError('Finder search cannot receive focus or Return; no query was entered.')

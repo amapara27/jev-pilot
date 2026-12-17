@@ -22,7 +22,9 @@ SEARCH_SITES = {"google": ("https://www.google.com/search", "q"),
                 "mdn": ("https://developer.mozilla.org/en-US/search", "q"),
                 "pypi": ("https://pypi.org/search/", "q"),
                 "maps": ("https://www.google.com/maps/search/", "query"),
-                "amazon": ("https://www.amazon.com/s", "k")}
+                "amazon": ("https://www.amazon.com/s", "k"),
+                "reddit": ("https://www.reddit.com/search/", "q"),
+                "wikipedia": ("https://en.wikipedia.org/w/index.php", "search")}
 SITE_NAMES = "|".join(SEARCH_SITES)
 CHROMIUM_CLICK_BROWSERS = {"com.google.Chrome", "net.imput.helium"}
 CLICK_BROWSERS = {"com.apple.Safari", *CHROMIUM_CLICK_BROWSERS}
@@ -118,7 +120,9 @@ def search_url(site: str, query: str) -> str | None:
     if any(ord(c) < 32 or c in "\u2028\u2029" for c in query):
         return None
     base, parameter = SEARCH_SITES[site]
-    return base + ("?api=1&" if site == "maps" else "?") + urlencode({parameter: query})
+    # Wikipedia jumps to an exactly titled article; fulltext keeps the results page the request asked for.
+    prefix = {"maps": "?api=1&", "wikipedia": "?fulltext=1&"}.get(site, "?")
+    return base + prefix + urlencode({parameter: query})
 
 
 def browser_url(text, window) -> str | None:

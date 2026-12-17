@@ -23,7 +23,7 @@ This early macOS command-line release is designed for short, explicit commands. 
 - Enter full screen or minimize the current window or a named running app.
 - Run multiple commands in one listening session.
 
-### Desktop agents and window layout (unreleased)
+### Desktop agents and window layout (0.5.0, unreleased)
 
 These commands are available in the source checkout. Open the intended chat in Claude or Codex before you start.
 
@@ -104,7 +104,7 @@ In Terminal, start a session with:
 jvpilot --listen --auto-approve-basic
 ```
 
-This skips routine confidence prompts for app opening/switching, website navigation, and Google/YouTube searches. Other approvals and safety checks stay active. Run `jvpilot --listen` to keep those routine prompts too.
+This skips routine confidence prompts for app opening/switching, website navigation, and supported site searches. Other approvals and safety checks stay active. Run `jvpilot --listen` to keep those routine prompts too.
 
 To skip routine confidence prompts for other supported commands as well, use:
 
@@ -114,6 +114,7 @@ jvpilot --listen --yes
 
 Approval is only asked for higher-risk actions, even with `--yes`:
 
+- sharing selected text with an app or site,
 - pressing Enter in Claude or Codex, including sending an agent prompt;
 - a control whose label or link destination sends, commits, grants, removes or signs in or out, such as Send, Submit, Pay, Checkout, Allow, Accept, Add to cart, Uninstall, Don't Save, Share, Sign in or Sign out;
 - a control you didn't name, and any web-page control you didn't name;
@@ -134,7 +135,7 @@ Push-to-talk is the default, so the microphone only feeds commands while you hol
 
 A floating panel shows the transcript, action progress, result, and approval state without taking keyboard focus. Use `--no-status` for Terminal-only feedback.
 
-When approval is needed, the panel shows **Approve** and **Deny** buttons, and Terminal shows a `y/N` prompt; either answer works, and anything typed before the prompt is ignored. Speech while an approval waits is ignored, so answer first. With `--no-status` and no Terminal to ask, the action is denied. After a command fails or is declined, the listener stays active; speak a fresh command after the result. Queued follow-up commands behind a failure are discarded. If five commands are already waiting, a new one is refused (“Busy, say it again”) and listening continues.
+When a prompt appears, click **Approve** or **Deny**, or answer `y/N` in Terminal. In push-to-talk mode you can also start a fresh **Right Option** hold and say **“yes”** or **“no.”** Earlier holds, other speech and answers spoken in always-on mode cannot approve an action. With `--no-status` and no Terminal to ask, the action is denied. After a command fails or is declined, the listener stays active; speak a fresh command after the result. Queued follow-up commands behind a failure are discarded. If five commands are already waiting, a new one is refused (“Busy, say it again”) and listening continues.
 
 Stop by saying **“stop listening,” “stop pilot,”** or **“quit pilot.”** You can also press **Control-C** in Terminal. Stopping cancels pending work before its next action; it cannot undo an action already sent. Run the start command again for a new session.
 
@@ -155,7 +156,16 @@ Stop by saying **“stop listening,” “stop pilot,”** or **“quit pilot.�
 | Create and fill a document | “create a new document in TextEdit and type hello world” |
 | Select text | “select all” |
 | Edit text by voice | “delete the last word” · “new paragraph” |
-| Click in Safari | “click Downloads” · “click Show details” |
+| Click in Safari, Chrome or Helium | “click Downloads” · “click login” |
+| Search a site | “search GitHub for MLX” · “search MDN for fetch” · “find Flask on PyPI” |
+| Choose a result | “open the second result” |
+| Fill a field | “type hello in the Email field” |
+| Choose by number | “show numbers” followed by “click 14” or “type hello in 4” · “hide numbers” |
+| Work with selected text | “search Google for this error” · “copy this into a new note” · “ask Claude to explain this selection” |
+| Teach a pronunciation | “learn Code X means Codex” |
+| Switch by title | “switch to the Jev Pilot window in VS Code” · “open the authentication conversation in Codex” |
+| Edit a sentence | “replace Tuesday with Wednesday” · “select the last sentence” |
+| Get local suggestions | “what can I say here?” |
 | Edit with the clipboard | “copy” · “cut” · “paste” |
 | Undo or redo | “undo” · “redo” |
 | Browser tabs | “open a new tab” · “go to the next tab” · “go to the previous tab” · “switch to the GitHub tab” · “close this tab” |
@@ -169,7 +179,15 @@ Stop by saying **“stop listening,” “stop pilot,”** or **“quit pilot.�
 
 Text commands need an editable field; select-all also needs existing text. Typing inserts at the caret or replaces selected text. “Maximize” means enter full screen. Use short, explicit requests and name the app for document workflows. If a command is misheard, wait for its result and speak a fresh instruction; completed actions are not automatically undone.
 
-“Delete the last word” removes the word immediately before a collapsed caret, including trailing spaces, while preserving text after it. It requires native text-replacement and selection support. “New paragraph” inserts two line breaks in a writable multiline editor. Named Safari clicks require accessible English labels and a complete bounded scan; duplicate or unavailable targets stop without clicking. Link redirects may remain unverified.
+“Delete the last word” removes the word immediately before a collapsed caret, including trailing spaces, while preserving text after it. It requires native text-replacement and selection support. “New paragraph” inserts two line breaks in a writable multiline editor. Replacement needs one exact match in the editor. Sentence selection uses punctuation and line breaks.
+
+Search templates cover Google, YouTube, GitHub, MDN, PyPI, Maps and Amazon. Result numbers count accessible heading links in page order. Pages that use other layouts may return no match.
+
+During a listening session, duplicate matches offer numbers when the Mac can locate them. Say “show numbers” to label up to 99 visible controls, including unnamed buttons. Pick a number within a minute. A changed target or page invalidates the choice. Use the status panel for onscreen badges.
+
+Pronunciations are stored in macOS preferences and apply to command targets. After teaching “Code X,” saying “switch to Code X, type Code X” still writes “Code X.” If the speech model joins “open” to a name, Pilot checks for a unique installed app using your learned pronunciations too. If it hears an unknown word such as “Cod” for “cut,” it asks you to repeat the command.
+
+Window switching requires a running app and a readable window title. Conversation switching depends on the chat sidebar exposing its titles and selection or an observable title change.
 
 ## How it works
 
@@ -206,7 +224,7 @@ For comparison, paid plans for HeyClicky, a subscription desktop assistant, cost
 
 ## Limits and privacy
 
-Menus must expose supported English labels. Safari clicks can miss controls far down large pages, because Jev Pilot reads a limited number of page elements; a fix is planned for the next release. Tab commands (new, close, next, previous and named) are tested in Safari, Chrome and Helium. History, reload and zoom controls are tested in Safari; other browsers vary. Quitting apps, creating Terminal windows, submitting Terminal commands, and choosing a Music playlist are not supported. Secure, read-only, or unreadable text fields cannot be edited.
+Menus must expose supported English labels. Web clicks scan up to 2,048 elements within three seconds. An incomplete scan can still prevent a named click. Tab commands (new, close, next, previous and named) are tested in Safari, Chrome and Helium. History, reload and zoom controls are tested in Safari; other browsers vary. Quitting apps, creating Terminal windows, submitting Terminal commands, and choosing a Music playlist are not supported. Secure, read-only, or unreadable text fields cannot be edited.
 
 An `unsupported` result means no suitable action was available. An `unverified` result means an action may have happened, but Jev Pilot could not confirm it. Check the app before repeating a command, especially note creation or typing.
 
@@ -217,7 +235,9 @@ Speech transcription runs on your Mac, with the speech model pinned to a fixed v
 - labels of controls in the focused window. For click commands, only labels that share a word with what you said, at most 16;
 - tab titles for tab commands, and, for commands that select or open a file, the Finder filenames it can see (only the named file when one matches).
 
-Link destinations, full file paths, document text and clipboard contents stay local. Session reports contain transcripts and dictated text; review them before sharing.
+Selected-text commands ask before sharing up to 4,096 characters with Google, Notes, Claude or Codex. Jev Pilot rechecks the selection and uses a placeholder in the Jev request and saved decision. Sending a prompt to an agent requires a separate approval. Google searches can appear in browser history, and destination apps can retain the shared text.
+
+Link destinations, full file paths and clipboard contents stay local during action selection. Session reports contain transcripts and dictated text; review them before sharing.
 
 **Do not speak passwords, API keys, access tokens, or other credentials.** Spoken goals are sent to TypeSafe and saved in local session reports; credential detection and redaction are not provided. Finder candidate filenames may be sent to TypeSafe, but their full file paths stay local unless you include a path in your spoken goal.
 
@@ -234,14 +254,9 @@ Link destinations, full file paths, document text and clipboard contents stay lo
 
 ## Roadmap
 
-Future work focuses on commands that are faster to say than to do by hand, such as searching a site, filling in a form, or chaining several steps, rather than one-key actions like reload. Existing commands stay.
+### Next release (0.5.0, unreleased)
 
-### Next release: everyday control
-
-- **Click things by name:** “click Sign in” · “open the Pricing link”, for buttons and links on web pages and in apps.
-- **Voice text editing:** “delete the last word” · “replace Tuesday with Wednesday” · “new paragraph” · “select the last sentence”.
-- **Media and system controls:** “pause music” · “next song” · “play my Main playlist” · “volume to 30” · “turn on dark mode”.
-- **Quit apps and close windows:** “quit Music” · “close this window”, with approval whenever unsaved work could be lost.
+The checkout includes desktop agent prompts, window placement, named clicks, forms, site searches, numbered controls, selected-text actions and title switching. It also adds personal pronunciations, spoken approvals, sentence editing and local command suggestions. Real-app and microphone acceptance is still pending.
 
 ### Later: multi-step commands
 

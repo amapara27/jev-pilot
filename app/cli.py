@@ -23,7 +23,7 @@ from .models import ActionCandidate
 from .config import ConfigurationError, api_key_locations, user_data_directory
 
 from .desktop import MacDesktop
-from .runtime import prepare_draft, run_goal
+from .runtime import goal_report, prepare_draft, run_goal, spoken_goal
 from .safety import requires_confirmation
 from .voice_status import VoiceStatus
 
@@ -174,6 +174,14 @@ def _voice_session(
     stopping = Event()
     capture_done = Event()
     approval_wait = Event()
+    held_at = 0
+    if target_desktop is not None and getattr(status, 'panel', None) is not None:
+        target_desktop.show_badges = getattr(status, 'show_badges', None)
+
+    def on_hold(timestamp):
+        nonlocal held_at
+        held_at = timestamp
+
     committed = queue.Queue(maxsize=5)
     transcripts: list[str] = []
     runs: list[dict[str, object]] = []
@@ -207,7 +215,7 @@ def _voice_session(
         """Publish one latest partial for the main thread without reading the desktop."""
 
         nonlocal draft_slot
-        if not stop_phrase(text):
+        if not stop_phrase(text) and not approval_wait.is_set():
             with draft_lock:
                 draft_slot = (turn, text)
 
@@ -237,7 +245,9 @@ def _voice_session(
             return
         attempts += 1
         try:
-            candidate = prepare_draft(text, target_desktop, draft_pool.submit, model=args.model, client=client)
+            goal = spoken_goal(text, target_desktop)
+            candidate = (prepare_draft(goal, target_desktop, draft_pool.submit, model=args.model, client=client)
+                         if goal is not None else None)
         except Exception:
             # The final path reports any error that persists after a fresh observation.
             return
@@ -273,7 +283,7 @@ def _voice_session(
         status.update('listening', text)
         if not approval_wait.is_set():
             print(f"\rPartial: {text}", end="", file=output, flush=True)
-        if stream is not None:
+        if stream is not None and not approval_wait.is_set():
             stream.partial(text)
 
     def on_final(text: str) -> None:
@@ -288,6 +298,8 @@ def _voice_session(
         if args.transcribe_only:
             return
         if approval_wait.is_set():
+            if args.push_to_talk and status.spoken_answer(text, held_at):
+                return
             # Speech during an approval is likely about it; running it later would surprise.
             reject(text, 'Answer the approval first', 'Ignored while an approval is waiting; say it again afterward.')
             return
@@ -306,6 +318,7 @@ def _voice_session(
                 on_partial=on_partial,
                 on_pause=on_pause if draft_pool is not None else None,
                 on_boundary=on_boundary,
+                on_hold=on_hold,
                 on_state=status.update,
                 stop_event=stopping,
                 eou_silence_ms=args.silence_ms,
@@ -333,10 +346,11 @@ def _voice_session(
                 print(f"\nDenied: {action.description} needs approval, but there is no Terminal or status panel to ask.",
                       file=output, flush=True)
                 return False
-            status.update('approval', action.description)
+            hint = 'Hold Right Option and say yes or no. ' if args.push_to_talk else ''
+            status.update('approval', hint + action.description)
             status.pump()
             print(f"Confirm spoken action: {action.description} [y/N] ", end="", file=output, flush=True)
-            return _confirm_action(target_desktop, '', cancel_event=stopping, status=status if panel else None)
+            return _confirm_action(target_desktop, '', cancel_event=stopping, status=status if panel or args.push_to_talk else None)
         finally:
             approval_wait.clear()
             status.update('working', action.description)
@@ -363,23 +377,28 @@ def _voice_session(
             status.pump()
 
         try:
-            result = run_goal(
-                goal,
-                target_desktop,
-                model=args.model,
-                dry_run=args.dry_run,
-                approve=approve,
-                client=client,
-                cancel_event=stopping,
-                allowed_operations={"OPEN_APP", "FOCUS_APP", "STOP"} if prefix else None,
-                intended_bundle=intended_bundle if not prefix else None,
-                stream_app=intended_bundle if prefix else None,
-                auto_approve_basic=args.auto_approve_basic,
-                draft=current_draft,
-                speech_ended_at=speech_ended_at,
-                idle=idle,
-                idle_end=lambda: status.thinking(False),
-            )
+            command = goal if prefix else spoken_goal(goal, target_desktop)
+            if command is None:
+                result = goal_report(goal)
+                result["reason"] = "No recognizable command. Say the complete command and try again."
+            else:
+                result = run_goal(
+                    command,
+                    target_desktop,
+                    model=args.model,
+                    dry_run=args.dry_run,
+                    approve=approve,
+                    client=client,
+                    cancel_event=stopping,
+                    allowed_operations={"OPEN_APP", "FOCUS_APP", "STOP"} if prefix else None,
+                    intended_bundle=intended_bundle if not prefix else None,
+                    stream_app=intended_bundle if prefix else None,
+                    auto_approve_basic=args.auto_approve_basic,
+                    draft=current_draft,
+                    speech_ended_at=speech_ended_at,
+                    idle=idle,
+                    idle_end=lambda: status.thinking(False),
+                )
         except Exception as caught:
             # One broken goal must not end the session; report it like any failed run.
             result = {"goal": goal, "outcome": "failed", "verified": False, "steps": [], "timings_ms": {},
@@ -390,7 +409,7 @@ def _voice_session(
         entry = {"transcript": goal, "source": "stable_prefix" if prefix else "final", **result}
         runs.append(entry)
         status.update('completed' if result['outcome'] in {'completed', 'dry_run'} else 'failed',
-                      goal if result['outcome'] in {'completed', 'dry_run'} else str(result.get('reason', result['outcome'])))
+                      result.get('reason', goal) if result['outcome'] in {'completed', 'dry_run'} else str(result.get('reason', result['outcome'])))
         status.pump()
         print(json.dumps(entry, indent=2, sort_keys=True), file=output, flush=True)
         if result["outcome"] not in {"completed", "dry_run"}:

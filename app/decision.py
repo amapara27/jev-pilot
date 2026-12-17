@@ -84,7 +84,7 @@ def build_questions(menu: SemanticMenu, operations: Mapping[str, dict]) -> dict[
         "finder_item with SELECT_ITEM, then OPEN_ITEM only after selection verified. "
         "Never guess among ambiguous file names or treat query entry as opening a file. "
         "For website navigation use OPEN_WEBSITE with a browser app and the exact destination span. "
-        "For Google/YouTube search use SEARCH_WEB with a website_search target and exact query. "
+        "For site search use SEARCH_WEB with a website_search target and exact query. "
         "Use the browser the request names; otherwise the active browser; otherwise default_browser=true. "
         "These operations open a URL directly; app activation and editor typing are unnecessary. "
         "Use remaining_operations and verified_steps to advance, never repeat an effect. "
@@ -95,6 +95,12 @@ def build_questions(menu: SemanticMenu, operations: Mapping[str, dict]) -> dict[
         "Choose UNSUPPORTED for an unlisted operation, STOP when no safe step advances it. "
         "App activation can be a prerequisite; it alone does not complete a multi-step goal. "
     )
+    if menu.intent.get('mode') == 'named_field':
+        guidance += (
+            f"The user explicitly named the one grounded editable field. The next step is "
+            f"{menu.intent['next_operation']}. Use its supplied field ID and the exact text span. "
+            "Focusing the field prepares typing without inserting text."
+        )
     questions = {
         "operation": Choice(instructions=guidance + "Select the next operation from those executable now.",
                             criteria={key: None for key, criterion in operations.items() if criterion["available_targets"]}),
@@ -201,6 +207,24 @@ def _live_call(key: str, state: Any, questions: Mapping[str, Any], model: str) -
         _live_lock.release()
 
 
+def request_choices(state: Any, questions: Mapping[str, Any], *, api_key: str | None, model: str,
+                    client: SystemOneClient | None) -> tuple[Any, int]:
+    """Send one validated-size request; provider errors are sanitized for reports."""
+
+    started = perf_counter_ns()
+    try:
+        if client is not None:
+            response = client.system_one(state, questions, model=model)
+        else:
+            key = (api_key or "").strip()
+            if not key:
+                raise JevCallError("A TypeSafe API key is required.")
+            response = _live_call(key, state, questions, model)
+    except TypeSafeError as error:
+        raise _provider_error(error) from error
+    return response, (perf_counter_ns() - started) // 1_000_000
+
+
 def select_action(
     transcription: str,
     desktop_state: Mapping[str, JSONValue],
@@ -251,6 +275,11 @@ def select_action(
                      if not (facts.get("scope") == "application" and name in {"bundle_identifier", "process_identifiers"}
                              or facts.get("scope") in {"finder_item", "control"} and name == "url")}
                for key, facts in menu.targets.items() if key in compatible}
+    # A spoken number names the target, so its on-screen label stays local (safety still reads it).
+    numbered = menu.intent.get('numbered')
+    if numbered and numbered[0] in targets:
+        facts = {name: value for name, value in targets[numbered[0]].items() if name != 'label'}
+        targets[numbered[0]] = {**facts, 'scope': 'numbered_target', 'number': numbered[1]}
     # Closed target Choices already encode compatibility; repeating their lists bloats state.
     operations = {operation: {key: value for key, value in facts.items() if key != 'available_targets'}
                   for operation, facts in criteria.items()}
@@ -261,18 +290,7 @@ def select_action(
             raise JevCallError(f"Jev question {name} has {len(question.criteria)} options; the API permits at most 255. No request or effect was sent.")
     state["semantic_options"] = {"operations": operations,
                                  "targets": targets, "payloads": menu.payloads}
-    started = perf_counter_ns()
-    try:
-        if client is not None:
-            response = client.system_one(state, questions, model=model)
-        else:
-            key = (api_key or "").strip()
-            if not key:
-                raise JevCallError("A TypeSafe API key is required.")
-            response = _live_call(key, state, questions, model)
-    except TypeSafeError as error:
-        raise _provider_error(error) from error
-    latency = (perf_counter_ns() - started) // 1_000_000
+    response, latency = request_choices(state, questions, api_key=api_key, model=model, client=client)
 
     answers = getattr(response, "choices", None)
     if not isinstance(answers, Mapping) or set(answers) != set(questions):

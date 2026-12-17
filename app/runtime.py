@@ -10,19 +10,20 @@ import sys
 from time import perf_counter, monotonic, sleep
 from typing import Callable
 
-from .decision import JevCallError, select_action
-from .commands import FIELD, TITLE, NUMBER, RESULT, SELECT_FILE, LOCAL, LEARN, SELECTIONS, text_edit, vocabulary
+from .decision import JevCallError, request_choices, select_action
+from .commands import FIELD, TITLE, NUMBER, RESULT, SELECT_FILE, LOCAL, LEARN, SELECTIONS, spoken_number, text_edit, title_request, vocabulary
 from .agent_control import agent_prompt
 from .config import ConfigurationError, load_api_key
 from .models import ActionCandidate, JevDecision
 from .desktop import DesktopError, DesktopState
 from .safety import blocked_goal, disposition
 from .verification import verify_action, editor_readiness, note_body, same_created_note
-from .semantics import SemanticError, SemanticMenu, PREPARATION_OPERATIONS, required_workflow_operations
+from .semantics import SemanticError, SemanticMenu, PREPARATION_OPERATIONS, TYPING_START, required_workflow_operations
 from .text_input import TextInputError
 from .targeting import local_help, selected_text, clear_numbers, display_numbers
 from .web_navigation import SITE_NAMES, WEB_OPERATIONS, search_url
 from .interactions import QUOTES, command_actions, action_operation
+from .generic import eligible, run as run_generic
 
 
 MAX_STEPS = 4
@@ -51,22 +52,26 @@ def _goal_commands(goal, required, desktop):
     desktop.layout_index = 0
     if hasattr(desktop, 'interactions'):
         desktop.interactions.edit = text_edit(goal)
-    desktop.title_request = TITLE.fullmatch(goal)
+    desktop.title_request = title_request(goal)
     desktop.result_request = RESULT.fullmatch(goal)
     desktop.number_request = NUMBER.fullmatch(goal)
     desktop.field_request = FIELD.fullmatch(goal)
     desktop.named_click |= goal.casefold().rstrip('.!?') in LOCAL or bool(desktop.number_request)
     desktop.numbering = goal.casefold().rstrip('.!?') == 'show numbers' or bool(desktop.number_request)
+    if desktop.number_request and getattr(desktop, 'numbers', None):
+        # Re-observe a duplicate chat title in the same sidebar scope as its original badges.
+        if all(getattr(item, 'conversation', False) for item, _ in desktop.numbers[3]):
+            desktop.numbering = False
     if prompt:
         return (['enter'], ['TYPE_TEXT', 'enter'], None) if prompt.send else ([], [], None)
-    if SELECT_FILE.fullmatch(goal):
+    if desktop.title_request or SELECT_FILE.fullmatch(goal):
         return [], [], None
     commands = command_actions(goal)
     ordered = command_actions(goal, with_positions=True)
     masked = re.sub(QUOTES, lambda match: ' ' * len(match.group()), goal)
-    typing = re.search(r'\b(?:type|write|dictate|insert)\s+', masked, re.I)
+    typing = TYPING_START.search(masked)
     if commands and typing and 'TYPE_TEXT' in required:
-        ordered.append((typing.start(), 'TYPE_TEXT'))
+        ordered.append((typing.end(), 'TYPE_TEXT'))  # where the typed words begin, after a "find" that opens their field
     return commands, [command for _, command in sorted(ordered)], typing
 
 
@@ -110,6 +115,15 @@ def spoken_goal(goal, desktop):
 
     if blocked_goal(goal):
         return goal
+    if getattr(desktop, 'numbers', None):
+        # Only while badges are shown is "click two" a number; dictated text keeps homophones like "in to".
+        click = re.fullmatch(r'((?:click|tap|press|choose)\s+(?:number\s+)?)([a-z]+(?:[\s-][a-z]+)?)([.!?]?)', goal, re.I)
+        field = re.fullmatch(r'((?:type|enter|write|insert)\s+.+\s+(?:in|into)\s+(?:the\s+)?(?:field\s+)?)'
+                             r'([a-z]+(?:[\s-][a-z]+)?)([.!?]?)', goal, re.I)
+        match = click or field
+        number = match and spoken_number(match[2], homophones=bool(click))
+        if number:
+            goal = f'{match[1]}{number}{match[3]}'
     # ASR sometimes joins an explicit verb to an app or search destination.
     joined = re.fullmatch(r'(open)([^\s].*?)[.!?]?', goal, re.I)
     if joined:
@@ -124,7 +138,7 @@ def spoken_goal(goal, desktop):
         # A broken field command must not reach unrelated app controls.
         return None
     goal = re.sub(rf'^(search)(?=(?:finder|{SITE_NAMES})\s+for\s+)', r'\1 ', goal, flags=re.I)
-    separator = re.search(r'\b(?:window|conversation|chat)\s+(and)\s+', goal, re.I)
+    separator = re.search(r'\b(?:window|conversation|chat|thread)\s+(and)\s+', goal, re.I)
     if separator:
         candidate = goal[:separator.start(1)] + 'in' + goal[separator.end(1):]
         named = TITLE.fullmatch(vocabulary(candidate))
@@ -171,7 +185,77 @@ def goal_report(goal):
     }
 
 
-def run_goal(
+def _ask(model, client):
+    """The generic loop's Jev request, with the same key handling as _select."""
+
+    def ask(state, questions):
+        global _session_key
+        if client is not None:
+            return request_choices(state, questions, api_key=None, model=model, client=client)
+        key = _session_key = _session_key or load_api_key()
+        try:
+            return request_choices(state, questions, api_key=key, model=model, client=None)
+        except (JevCallError, ConfigurationError):
+            _session_key = None
+            raise
+    return ask
+
+
+def _unrecognized(goal, desktop):
+    """No fast path owns this request, or a Finder search was assumed outside Finder."""
+
+    goal = vocabulary(goal)
+    key = goal.strip().casefold().rstrip('.!?')
+    if (blocked_goal(goal) or key in LOCAL or key in SELECTIONS or LEARN.fullmatch(goal) or NUMBER.fullmatch(goal)
+            or command_actions(goal) or re.match(r'\s*(?:please\s+)?(?:open|launch|focus|switch\s+to|go\s+to)\b', goal, re.I)):
+        return False
+    required = required_workflow_operations(goal)
+    if required == {'SEARCH'} and not re.search(r'\bfinder\b', goal, re.I):
+        front = desktop.frontmost()
+        return front is None or front.bundleIdentifier() != 'com.apple.finder'
+    return not required
+
+
+# Fast-path discovery found nothing by that name before any Jev request; these may hand over.
+NOT_FOUND = ('No unique installed app', 'No matching accessible target', 'Name one running app')
+
+
+def run_goal(goal: str, desktop: object, **options) -> dict[str, object]:
+    """Fast paths first; a request none of them owns goes to the generic loop."""
+
+    simple = not (options.get('dry_run') or options.get('allowed_operations') is not None
+                  or options.get('stream_app') or options.get('intended_bundle')) and eligible(goal)
+    first = simple and _unrecognized(goal, desktop)
+    report = goal_report(goal) if first else _run_fast_path(goal, desktop, **options)
+    # A fast path that found nothing (more) to do hands over, after its own effects only if every one was verified.
+    fallback = (report['outcome'] in {'unsupported', 'stopped'} or report['outcome'] == 'failed'
+                and str(report.get('reason', '')).startswith(NOT_FOUND)) and all(
+        step['verified'] for step in report['steps'] if step['effect_sent'])
+    if not simple or not (first or fallback):
+        return report
+    started = perf_counter()
+    try:
+        run_generic(report, vocabulary(goal), desktop, ask=_ask(options.get('model', 'jev-latest'), options.get('client')),
+                    approve=options.get('approve', lambda _: False), cancel_event=options.get('cancel_event'),
+                    auto_approve_basic=options.get('auto_approve_basic', False))
+    except (DesktopError, JevCallError, ConfigurationError, SemanticError, TextInputError) as error:
+        if isinstance(error, TextInputError) and report['steps']:
+            report['steps'][-1]['effect_sent'] = error.effect_sent
+            report['effect_sent'] = any(item['effect_sent'] for item in report['steps'])
+        report.update(outcome='failed', reason=str(error))
+    except KeyboardInterrupt:
+        if options.get('cancel_event') is not None:
+            options['cancel_event'].set()
+        report.update(outcome='cancelled', reason='Interrupted; any already sent effect cannot be undone.')
+    except Exception as error:
+        report.update(outcome='failed', reason=f'Native or provider integration failed ({type(error).__name__}).')
+    finally:
+        report['timings_ms']['generic'] = round((perf_counter() - started) * 1_000)
+        report['timings_ms']['total'] = report['timings_ms'].get('total', 0) + report['timings_ms']['generic']
+    return report
+
+
+def _run_fast_path(
     goal: str,
     desktop: object,
     *,

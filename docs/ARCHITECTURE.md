@@ -4,17 +4,33 @@
 
 ### Desktop agents and window layout
 
-`agent_control.py` recognizes explicit Claude and Codex prompts. The app, field, insertion and optional Enter each use the existing Jev decision loop. Only the original prompt span is offered for typing. The scanner requests Electron's `AXManualAccessibility` hint and uses the available tree even if the hint is unsupported. Agent editor scans and explicit button scans allow up to 1,536 nodes in two seconds. Named agent buttons require an exact unique label. Chat history and native handles stay local.
+`agent_control.py` recognizes explicit Claude and Codex prompts. The app, field, insertion and optional Enter each use the existing Jev decision loop. Only the original prompt span is offered for typing. The scanner requests Electron's `AXManualAccessibility` hint and uses the available tree even if the hint is unsupported. Agent editor and button scans each allow up to 1,536 nodes. The time limits are two seconds for editors and three for explicit clicks. Named agent buttons require an exact unique label. Chat history and native handles stay local.
 
-An agent prompt requires one recognized message box with an empty baseline before typing. Enter requires approval even with `--yes`. A send rechecks the verified value, caret, process, window and field. A cleared composer is local evidence only. Changed focus or a newline cannot prove submission. No submission is retried. The matrix exercises installed Claude and Codex separately with supervised chats. A browser fixture or window placement cannot establish agent compatibility.
+An agent prompt requires one recognized composer: a text area labelled as a message box (Codex says "Ask ChatGPT" or "Work with ChatGPT"), or a ProseMirror text area inside an application group or fieldset below the main landmark, so editable copies of earlier prompts in the thread never qualify. An empty composer may expose a single newline. Typing starts only from that empty baseline, and verification accepts the exact prompt with an optional trailing paragraph break. A multi-line prompt sets the empty composer's whole AXValue, because an empty ProseMirror ignores AXSelectedText, then places the caret after it once the value lands (Codex leaves it at 0). A conversation switch is verified by a changed window title, a newly selected sidebar item, or Claude's page moving to that chat's exact URL. Enter requires approval even with `--yes`. A send rechecks the verified value, caret, process, window and field. Enter is verified by the same composer becoming empty. Codex remounts its composer after a send, so a new empty composer in the same window counts only once the typed-into element reports invalid. A cleared composer is local evidence only. Changed focus or a newline cannot prove submission. No submission is retried. The matrix exercises installed Claude and Codex separately with supervised chats. A browser fixture or window placement cannot establish agent compatibility.
 
-`window_layout.py` converts usable AppKit display bounds to Accessibility coordinates. Each placement is a separate KEYBOARD_ACTION with a fresh window identity, frame and destination. A pair uses the primary screen. Moving to another display requires exactly two screens. Both AXSize and AXPosition must be writable and the resulting frame must match exactly. A failed second step leaves earlier effects in place.
+`window_layout.py` converts usable AppKit display bounds to Accessibility coordinates. Each placement is a separate KEYBOARD_ACTION with a fresh window identity, frame and destination. A pair uses the primary screen. Moving to another display requires exactly two screens. The executor sets AXPosition before AXSize so the old position cannot limit the new height. Tiles leave one point above a bottom Dock to accommodate macOS sizing. The resulting frame must match exactly. A failed second step leaves earlier effects in place.
+
+### Generic loop
+
+`app/generic.py` handles requests no fast path owns: nothing recognized, a Finder search assumed outside Finder, or a fast path that ended unsupported (or found no app by that name) without sending an effect. Explicit "click/tap/press/choose" requests stay on the fast path, so only word-matching labels leave the Mac for them. Blocked, local, selection and dry-run/streaming requests never reach it.
+
+Each step observes the front window and its menu bar's enabled leaf items in one bounded walk (4,000 nodes, 2 s; the Apple menu is never offered). Elements carry role, label, area and state; native handles, link URLs and text-field contents stay local. Jev answers one request: a verb (press, select, type, clear, increment, decrement, key, open search, open app, done, unsupported), one target per verb and an exact word-aligned transcript span. A window with more than 254 elements is decided area-first. Each step becomes an action of the existing kind (`PRESS_CONTROL`, `TYPE_TEXT`, `KEYBOARD_ACTION`, `SEARCH_WEB`, `OPEN_APP`) for `safety.disposition`: a control the request names by a shared word (or a listed synonym) runs without a prompt, anything else asks, and committing or state-discarding labels always ask. Any change of the target, focus, window, full-screen state or page within 1.5 s verifies the step; no change stops the loop. A verified element is never offered again, and Jev's DONE completes the request (`completion_scope: generic_effects`, weaker than an exact check). At most six steps.
+
+Follow-ups continue only into what the previous step opened: new controls the request names (or designates by position), a newly focused field (Finder's rename box lives outside the window tree and is always scanned), Enter right after typing, and at most one search or app launch; after a page change only page controls count. Each step after the first also answers a separate yes/no on whether the request is done. Any generic step below 0.82 confidence asks, even when named. Result links (heading links) get a reading-order `position`; "the second one" designates that result once and completes after it. Pages are scanned after they finish loading (`AXLoaded`) and their element count settles. A stated amount ("ten seconds") steps a slider until covered. SCROLL_UP/DOWN posts wheel events at a page or scroll area (Electron chats expose no scroll bar); the check re-measures the same lowest texts on the page. Labels drop URLs, host names, the home path and the Window menu's window list. A link press counts only if the page, window or app changed. When a fast path stops after verified effects (or finds no target), the loop continues from its history.
 
 ### Other controls
 
 `NativeInteractions` offers `delete_last_word` and `new_paragraph` through the existing Jev-selected KEYBOARD_ACTION path. Word deletion computes a local UTF-16 range before a collapsed caret, proves the selected range and unchanged editor value before replacing it, and verifies exact remaining text/caret. Paragraph insertion uses the guarded native text writer. Only a standalone delete-last-word request is exempt from the destructive-goal block.
 
-Explicit click goals enable bounded Safari web-control discovery in `NativeWorkflows`. Links retain validated HTTP destinations locally; only labels and capabilities enter the decision request. Unique named controls are offered to Jev; duplicates, incomplete scans, target/page drift and unsafe destinations refuse dispatch. Navigation, expanded state or concrete editor/document changes verify clicks; focus alone never does. A single named click completes after its first verified effect.
+Explicit clicks and result selection use `NativeWorkflows` in Safari, Chrome and Helium. For Chrome and Helium, the scanner requests `AXEnhancedUserInterface` when disabled and rechecks the foreground process after Chromium enables renderer actions. The browser scan stops at 2,048 nodes or three seconds. A named click needs a complete scan. Link destinations stay local. Ordinal results count accessible heading links in page order. A focus change alone cannot verify a press.
+
+`targeting.py` narrows choices to the requested field, window, conversation, result or numbered control. For a named field, Jev first chooses focus if needed. A fresh observation must show the field ready before Jev can choose insertion. The status panel shows up to 99 badges. Each number expires after a minute and binds to native identity, the window, page and geometry. A spoken number names its target, so that control's on-screen label stays local (safety still reads it). Duplicate names require a new choice. The executor rechecks the chosen target and applies the usual approval rules.
+
+`commands.py` applies learned names from macOS preferences to command targets. Help, vocabulary and the number display run locally. Selected-text actions require approval for the named destination and a second read of the source before any Jev decision. The selected content stays out of the decision and report. A placeholder carries the operation through the loop until the native action uses the approved text. Sending to an agent still requires its own approval.
+
+`NativeInteractions` verifies the UTF-16 selection for the last sentence and requires a unique exact match before replacing text. It checks the resulting text and caret. During a push-to-talk approval only a fresh hold started after the prompt can supply a spoken yes or no.
+
+`spoken_goal` checks draft and final transcripts before sending them to the decision loop. It can separate a joined verb and known app name, repair a title separator for a known app, and remove a single trailing sentence period from search and replacement commands. Dictation and agent prompts keep their punctuation. Reports retain the original transcript. An unknown single word stops before a Jev request.
 
 Voice capture bounds idle preroll and finalizes voiced input even if the decoder emits no partial text before capture ends. `VoiceStatus` coalesces decoder-thread updates into a nonactivating AppKit panel rendered on the main thread. Approval and active-action states take precedence over incoming partials. `--no-status` disables the panel. Functional tests start with the committed transcript after speech recognition.
 
@@ -59,7 +75,7 @@ voice: microphone callback → bounded ordered PCM queue → Nemotron streaming 
 
 ## Packaging and installed paths
 
-`pyproject.toml` defines distribution `jvpilot` version `0.4.0` with Python >=3.12,
+`pyproject.toml` defines distribution `jvpilot` version `0.5.0` with Python >=3.12,
 the setuptools build backend and console entry point `app.cli:main`. Only the `app`
 package enters the wheel; dependencies come from `requirements.txt` through
 setuptools dynamic metadata. Conda development and `python -m app` remain supported.
@@ -100,7 +116,7 @@ is rejected; quote those words to insert them literally.
 
 Interaction snapshots retain native window/focus/editor handles and baselines
 locally. A bounded 256-node/half-second scan collects enabled English menu
-commands and scroll areas, preferring the area containing focus. Only requested English menu branches are scanned. Scroll/window-only goals start at the window, and webpage children are deferred behind browser controls. Traversal tracks AXWebArea descendants so webpage tab groups and chart zoom widgets cannot become browser tab/zoom observations. Window observation remains reserved before the node budget is exhausted. Text commands
+commands and scroll areas, preferring the area containing focus. Only requested English menu branches are scanned, and only leaf items match a command: a submenu parent such as Safari's Edit > Find only opens its submenu. Scroll/window-only goals start at the window, and webpage children are deferred behind browser controls. Traversal tracks AXWebArea descendants so webpage tab groups and chart zoom widgets cannot become browser tab/zoom observations. Window observation remains reserved before the node budget is exhausted. Text commands
 require a verifiable focused editor, copy/cut require selection, and select-all
 requires text. Browser commands require a known browser and an observed menu, but not a focused editor. Missing AXFocusedUIElement suppresses text/Tab/Escape commands only; menus, grounded scrolling and native window controls remain eligible. Safari named-tab selection uses observed AX tab buttons. Browser/menu/scroll commands bind window/page/tab identity without binding an unrelated editor or caret; text commands retain exact editor/focus checks.
 Menu shortcuts invoke AXPress; select-all uses a writable native UTF-16 selection
@@ -125,14 +141,14 @@ offer only top/bottom. PID-posted wheel events no longer reach AppKit/WebKit vie
 (2026-10-25 native matrix), and routed ones move the user's pointer. Top/bottom set
 the scrollbar's minimum/maximum. Range, bounds, native scrollbar/window/focus and editor context are
 freshly validated. Verification requires movement in the requested direction
-or exact boundary position; no event replay. Safari/Finder standard AXScrollBar values use the normalized 0–1 range when min/max are both unsupported or both reported as 0. Unique axis-labelled child scrollbars are accepted. Paste reads bounded plain text only locally, checking stable changeCount before/after capture and before dispatch; neither clipboard contents nor native handles enter Jev state or reports. Copy/cut use changeCount plus unchanged/exactly cut editor evidence. TextEdit/Notes
+or exact boundary position; no event replay. Safari/Finder standard AXScrollBar values use the normalized 0–1 range when min/max are both unsupported or both reported as 0. Unique axis-labelled child scrollbars are accepted. Chrome and Helium expose no scrollbar or offset, so a focused web page scrolls up or down by paired arrow or Page Up/Down keys, offered only when a static text's marker bounds (AXBoundsForTextMarkerRange, valid once AXEnhancedUserInterface is on) can prove the movement; top/bottom and horizontal scrolling are not offered there. Paste reads bounded plain text only locally, checking stable changeCount before/after capture and before dispatch; neither clipboard contents nor native handles enter Jev state or reports. Copy/cut use changeCount plus unchanged/exactly cut editor evidence. TextEdit/Notes
 Enter verifies exact newline/caret; selection verifies the complete UTF-16 range.
 Paste verifies exact expected insertion and UTF-16 caret; undo/redo require changed editor values. Safari tab selection and closure require same-window native selection/count evidence or confirmed removal of the original window from AXWindows. Next/previous tab requires the adjacent selected tab in the same native tab order, including wraparound; a single unchanged tab cannot prove switching. Lost Accessibility permission/window evidence cannot prove closure. Zoom percentages must change in the requested direction on the same page/tab; reset availability can prove reset-to-default only, with proportional same-element geometry as the other zoom evidence. A successful selection can withdraw its action target, so verification uses another observation of the same native window. Tab creation/reopening needs count growth, history navigation needs a URL change, and reload needs busy/page identity evidence. Focus changes alone never prove these browser actions. Address-bar/find/key focus actions retain their specific focus evidence. Unobservable effects stay
 unverified even if the event was sent.
 
 --auto-approve-basic changes only confidence prompts for app activation, HTTP
 navigation and supported searches. It cannot bypass blocks, fresh identity checks
-or verification. Enter in Claude or Codex requires approval. Cut, other Enter commands and tab closure follow normal confidence rules, except that Safari new tab and Safari, Chrome and Helium close tab never prompt. Committing labels and destinations always ask, including agent permission grants. Other named clicks follow the existing requested-click policy. Terminal Y/N approval restores the exact original NSRunningApplication process with a bounded foreground wait, then runtime repeats all window/editor/text/selection checks; approval never transfers to another target. Continuous voice checkpoints after each run and survives
+or verification. Enter in Claude or Codex requires approval. Cut, other Enter commands and tab closure follow normal confidence rules, except that Safari new tab and Safari, Chrome and Helium close tab never prompt. Committing labels and destinations always ask, including agent permission grants. Other named clicks follow the existing requested-click policy; a chat or window named by its exact title counts as requested. Terminal Y/N approval restores the exact original NSRunningApplication process with a bounded foreground wait, then runtime repeats all window/editor/text/selection checks; approval never transfers to another target. Continuous voice checkpoints after each run and survives
 per-goal failures; queued follow-ups behind a failure are discarded. New utterances
 resume with fresh context. Voice approval polls the terminal's input readiness with a 50 ms bound rather than blocking in input(); spoken stop or capture failure cancels a pending prompt without a keyboard answer. The approval reader checks cancellation before restoration; the runtime checks again immediately after approval returns, before recording rejection or validating/dispatching further actions, and records cancelled rather than rejected. Typed-only approval retains its existing input() path. Spoken stop and Control-C cancel before the next effect;
 capture errors, overload and failed committed prefixes still stop the session.
@@ -147,13 +163,13 @@ app names fail before Jev; literal query/typing words do not authorize app actio
 Speech-prefix aliases come from the same catalog and exclude collisions.
 
 OPEN_WEBSITE selects a browser app and an exact named-site/domain/HTTP span.
-SEARCH_WEB selects a Google/YouTube site-and-browser target and an exact query.
+SEARCH_WEB selects an exact query, a browser and a site from `SEARCH_SITES` in `web_navigation.py`.
 Jev receives native default-browser facts; neither operation needs address-bar
 typing or Return. Local normalization rejects credentials, non-HTTP schemes,
 invalid domains/ports and control characters. Search uses URL encoding, and
 command-like query words stay literal. Finder SEARCH remains separate.
 Suffix-site search/find/locate forms propose an exact query span ending before
-“on/in YouTube/Google,” with optional browser context. Explicit Finder and prior
+the site name and its preposition, with optional browser context. Explicit Finder and prior
 typing remain shielded. Required effects classify these forms as SEARCH_WEB.
 The local resolver and eligible payload Choices reject inclusion of the site
 suffix, rather than silently rewriting a model-selected span.
@@ -274,7 +290,7 @@ insertion terminates workflows without explicit keyboard/scroll tails. These are
 
 ## Notes and Finder controls
 
-`NativeWorkflows` scans the active accessible app, at most 256 nodes and one second,
+By default `NativeWorkflows` scans at most 256 nodes in the active app within a second,
 using visible children and CFEqual identity across adjacent observations. Exact
 English New Note, Find and Open menu controls require AXPress and availability;
 prefer a unique menu item to a redundant toolbar button. Changed selected-note
@@ -298,7 +314,9 @@ carets or handles. Poll within three seconds, advance immediately on evidence an
 check cancellation each observation. All workflows use the same run_goal loop.
 
 SEARCH focuses only an identified writable Finder query, capped at 4096 characters, sets its exact value and sends paired PID-directed Return after rechecking foreground/window/query; it never rewrites a document or submits Terminal input. Finder prioritizes File → Find before dense window content, accepts supported search text/combobox fields when AXEnabled is unsupported and AXValue is writable, and rejects explicit disabled/error states. PREPARE_SEARCH exposes that field through Find. Query equality verifies query entry plus submission dispatch, not result readiness or opening. SELECT_ITEM
-requires a visible selectable item with a resolvable local URL. Deduplicate AX
+requires a visible selectable item with a resolvable local URL. A direct
+“select <name> and open it” request in Finder needs one exact filename before
+Jev receives a choice. Deduplicate AX
 representations of one URL; disable distinct same-name files. OPEN_ITEM requires
 exactly one native collection selection and the current Open menu. File device/inode/size/mtime and
 native item/window identity must remain unchanged. Verify the destination's
@@ -309,12 +327,13 @@ approval; existing app/focus/typing keeps 65%.
 
 ## Native text boundary
 
-Outside the agent apps, AX discovery retains a deeply focused editor first, then traverses at most 256
-nodes / 32 editable fields with a two-second scan budget in the focused window.
+Ordinary editor discovery retains the focused editor and scans up to 256 nodes.
+In Safari, Chrome and Helium, form and number requests extend the scan to 2,048 nodes.
+The editor limit is 32 fields within two seconds in the focused window.
 Container traversal is depth-first; table/list/outline/browser/collection children
 are deferred behind sibling editor panes. Prefer AXVisibleChildren in collections
 and scroll areas, falling back to AXChildren when unsupported. Each pending queue
-is capped at 256 handles. Inspect a directly focused text role first; a focused
+is capped at the scan limit. Inspect a directly focused text role first; a focused
 sidebar row/table does not bring its subtree ahead of the window's document pane.
 Do not descend into paragraph/attachment children of text fields. AXIdentifier is
 a bounded label fallback, allowing Jev to distinguish Note Body Text View from search.
@@ -322,20 +341,19 @@ Secure/password roles and
 protected ancestors are rejected before reading values. Disabled and read-only
 fields are excluded. Native CFEqual identity maps adjacent snapshots; fresh handles
 alone execute. Available AXWindow identity must match the observed focused window.
-Only the focused editor retains existing document value/selection locally. Prefer AXValue strings; bridge NSAttributedString through string(). If AXValue is unavailable, a successful integer AXNumberOfCharacters=0 proves an empty body. Nonempty fallback requires bounded AXStringForRange over the complete native range and matching UTF-16 length. Oversized/inconsistent/unreadable text and missing/invalid selections still prevent insertion. The insertion method itself is unchanged.
+Only the focused editor retains existing document value/selection locally. Prefer AXValue strings; bridge NSAttributedString through string(). If AXValue is unavailable, a successful integer AXNumberOfCharacters=0 proves an empty body. Nonempty fallback requires bounded AXStringForRange over the complete native range and matching UTF-16 length. Oversized/inconsistent/unreadable text and missing/invalid selections still prevent insertion.
 
 Immediately before effects, compare app PID, window/element identity, role/label,
 write capabilities, focus, exact value and selection. Repeat after approval and
 once more in the native executor. Caret offsets count UTF-16 units, not Python
-code points. Split-surrogate selections are rejected. Replacement touches only the
-selection via writable AXSelectedText; AXValue is never rewritten wholesale.
-If that attribute is not writable, use preflighted paired Quartz Unicode events,
-20 UTF-16 units per batch without splitting surrogate pairs. Guard foreground PID
+code points. Split-surrogate selections are rejected. The writer normally replaces the selection via AXSelectedText. For an empty Chrome or Helium textarea it can set AXValue after rechecking the same focused field, empty value and zero caret. Safari, Chrome and Helium single-line web fields with keyboard support can acknowledge AXSelectedText without changing the page, so they use paired Quartz Unicode events. This is also the route for editors without a writable selection. Each batch contains at most
+20 UTF-16 units. Quartz takes the string and its UTF-16 length. Keep surrogate
+pairs together. Guard foreground PID
 and focused native identity between batches without copying document text. Events
 are addressed to the selected PID with zero modifiers. No clipboard or Return/Tab
 key is used. A failed setter never falls back to keyboard events.
 
-Multiline text is supported through AXSelectedText on AXTextArea. Single-line fields
+Multiline text requires a writable AXTextArea setter. Single-line fields
 and keyboard fallback reject control/multiline characters. Terminal is type-only:
 require the focused AXTextArea caret at the exact buffer end with no selection;
 reject control characters and Unicode line separators through either dispatch path.

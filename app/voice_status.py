@@ -1,6 +1,7 @@
 """Show voice progress in a nonactivating native panel; keep AppKit on the main thread."""
 
 from threading import Lock
+from time import monotonic
 
 import AppKit as Cocoa
 from Foundation import NSDate, NSDefaultRunLoopMode, NSRunLoop, NSTimer
@@ -58,6 +59,8 @@ class VoiceStatus:
         self.busy = False
         self.shown = None
         self.answer = None
+        self.badges = []
+        self.approval_started = None
         if not enabled:
             return
         # A bare CLI process may not receive clicks; accessory allows them without a Dock icon or activation.
@@ -130,6 +133,7 @@ class VoiceStatus:
                 return
             self.busy = state in {'working', 'approval'}
             if state == 'approval' and self.state != 'approval':
+                self.approval_started = monotonic()
                 self.answer = None  # a click from an earlier approval never carries over
             self.state, self.message = state, message
 
@@ -143,8 +147,19 @@ class VoiceStatus:
 
     def _answer(self, approved):
         with self.lock:
-            if self.state == 'approval':
+            if self.state == 'approval' and self.answer is None:
                 self.answer = approved
+
+    def spoken_answer(self, text, held_at):
+        """Only a fresh push-to-talk hold can answer the current prompt once."""
+
+        word = text.strip().casefold().rstrip('.!?')
+        with self.lock:
+            if (self.state == 'approval' and self.answer is None and word in {'yes', 'no'}
+                    and self.approval_started is not None and held_at > self.approval_started):
+                self.answer = word == 'yes'
+                return True
+        return False
 
     def approval(self):
         """The panel's Approve/Deny answer, or None while it waits."""
@@ -153,11 +168,47 @@ class VoiceStatus:
             answer, self.answer = self.answer, None
             return answer
 
+    def show_badges(self, positions):
+        """Place click-through numbers in global AX coordinates without activating the app."""
+
+        for badge in self.badges:
+            badge.close()
+        self.badges.clear()
+        if not positions or self.panel is None:
+            return
+        self.badges_expire = monotonic() + 60
+        top = Cocoa.NSScreen.screens()[0].frame().size.height
+        occupied = set()
+        for number, x, y in positions:
+            x, y = round(x), round(top - y) - 20
+            while (x // 26, y // 20) in occupied:
+                x += 26
+            occupied.add((x // 26, y // 20))
+            badge = Cocoa.NSPanel.alloc().initWithContentRect_styleMask_backing_defer_(
+                Cocoa.NSMakeRect(x, y, 26, 20), Cocoa.NSWindowStyleMaskNonactivatingPanel |
+                Cocoa.NSWindowStyleMaskBorderless, Cocoa.NSBackingStoreBuffered, False)
+            badge.setReleasedWhenClosed_(False)
+            badge.setLevel_(Cocoa.NSFloatingWindowLevel)
+            badge.setIgnoresMouseEvents_(True)
+            badge.setHidesOnDeactivate_(False)
+            badge.setCollectionBehavior_(Cocoa.NSWindowCollectionBehaviorCanJoinAllSpaces |
+                                         Cocoa.NSWindowCollectionBehaviorFullScreenAuxiliary)
+            badge.setBackgroundColor_(Cocoa.NSColor.colorWithSRGBRed_green_blue_alpha_(0.1, 0.22, 0.52, 1))
+            field = label(13, Cocoa.NSFontWeightBold, 'whiteColor')
+            field.setAlignment_(Cocoa.NSTextAlignmentCenter)
+            field.setStringValue_(str(number))
+            field.setFrame_(Cocoa.NSMakeRect(0, 2, 26, 17))
+            badge.contentView().addSubview_(field)
+            badge.orderFrontRegardless()
+            self.badges.append(badge)
+
     def render(self):
         """Apply the latest state on AppKit's thread; full transcripts remain in Terminal."""
 
         if self.panel is None:
             return
+        if self.badges and monotonic() >= self.badges_expire:
+            self.show_badges([])
         with self.lock:
             state, message = self.state, self.message
         if (state, message) == self.shown:
@@ -222,6 +273,7 @@ class VoiceStatus:
     def close(self):
         """Release the timer and panel on every session exit."""
 
+        self.show_badges([])
         if self.timer is not None:
             self.timer.invalidate()
         if self.panel is not None:

@@ -7,7 +7,7 @@ import re
 from urllib.parse import urlsplit
 
 from .models import ActionCandidate, JSONValue
-from .commands import FIELD, TITLE, RESULT, SELECT_FILE, text_edit
+from .commands import FIELD, RESULT, SELECT_FILE, text_edit, title_request
 from .agent_control import agent_prompt
 from .web_navigation import SITE_NAMES, SITE_FIRST_SEARCH, WEB_OPERATIONS, navigation_spans, normalize_web_url, search_url, suffix_search_span
 from .interactions import PATTERNS, QUOTES, command_actions, action_operation
@@ -47,6 +47,10 @@ PREPARATION_OPERATIONS = {
 }
 
 
+# Where typed text starts; "find pricing on this page" types "pricing" into the find field.
+TYPING_START = re.compile(r"\b(?:type|write|dictate|insert)\s+|\bfind\s+(?!(?:on|in)\s)(?=(?:\S+\s+){1,6}?(?:on|in)\s+(?:this|the)\s+page)", re.I)
+
+
 class SemanticError(ValueError):
     """Indicates an incompatible choice or an exceeded local extraction bound."""
 
@@ -73,7 +77,9 @@ class SemanticMenu:
             if target_id != 'none' and bundle != self.intent['bundle']:
                 raise SemanticError('The selected app does not match the explicit command/workflow.')
         if operation in {"STOP", "UNSUPPORTED"}:
-            valid = target_id == payload_id == "none"
+            # A span on a stop sends nothing and authorizes nothing, so it is dropped rather than failing the request.
+            valid = target_id == "none"
+            payload_id, payload = "none", self.payloads["none"]
         elif operation in {"OPEN_APP", "FOCUS_APP", "OPEN_APP_FOR_TEXT", "FOCUS_APP_FOR_TEXT", "OPEN_APP_FOR_WORKFLOW", "FOCUS_APP_FOR_WORKFLOW"}:
             valid = target.get("scope") == "application" and not target["active"]
             valid = valid and (operation in PREPARATION_OPERATIONS or payload_id == "none")
@@ -182,7 +188,10 @@ class SemanticMenu:
                     description = f"{'Select' if operation == 'SELECT_ITEM' else 'Open'} {target['label']!r} ({target['url']})."
                 if operation == "PRESS_CONTROL":
                     parameters["label"] = target["label"]
-                    parameters["requested_click"] = requested_click(self.goal, target["label"])
+                    title = title_request(self.goal)
+                    # A chat or window named by its exact title is the user's own choice, like "click <label>".
+                    parameters["requested_click"] = (target["label"].casefold() == title["title"].strip('"“”\'').casefold()
+                                                     if title else requested_click(self.goal, target["label"]))
                     parameters.update(url=target.get("url"), in_web=bool(target.get("in_web")))
                     description = f"Press {target['label']!r} in the active app."
                     if target.get("url"):
@@ -246,6 +255,8 @@ def extract_payloads(goal: str) -> dict[str, dict[str, JSONValue]]:
         return {"none": {"description": "No payload."},
                 "span_0": {"start": prompt.start, "end": prompt.end, "text": value}}
     field = FIELD.fullmatch(goal)
+    # "find pricing on this page": the text is exactly the words between find and the page.
+    field = field or re.search(r'\bfind\s+(?P<text>(?!(?:on|in)\s).+?)\s+(?:on|in)\s+(?:this|the)\s+page\b', goal, re.I)
     if field:
         start, end = field.span('text')
         if re.fullmatch(QUOTES, field['text']):
@@ -316,7 +327,7 @@ def required_workflow_operations(goal: str) -> set[str]:
 
     if FIELD.fullmatch(goal):
         return {'TYPE_TEXT'}
-    if TITLE.fullmatch(goal) or RESULT.fullmatch(goal):
+    if title_request(goal) or RESULT.fullmatch(goal):
         return {'PRESS_CONTROL'}
     if SELECT_FILE.fullmatch(goal):
         return {'SELECT_ITEM', 'OPEN_ITEM'}
@@ -326,7 +337,7 @@ def required_workflow_operations(goal: str) -> set[str]:
     if prompt:
         return {'TYPE_TEXT', 'KEYBOARD_ACTION'} if prompt.send else {'TYPE_TEXT'}
     command = re.sub(r'"(?:\\.|[^"\\])*"|“[^”]*”|(?<!\w)\x27[^\x27]*\x27(?!\w)', lambda match: " " * len(match.group()), goal)
-    typing = re.search(r"\b(?:type|write|dictate|insert)\s+", command, re.IGNORECASE)
+    typing = TYPING_START.search(command)
     search = re.search(SITE_FIRST_SEARCH + rf"|\b(?:google\s+|search\s+(?:(?:the\s+)?web|{SITE_NAMES})(?:\s+for)?\s+)", command, re.IGNORECASE)
     web_search = search is not None and (typing is None or search.start() < typing.start())
     suffix = suffix_search_span(goal)
@@ -348,7 +359,8 @@ def required_workflow_operations(goal: str) -> set[str]:
     if re.search(r"\b(?:click|tap|press|choose)\b|\b(?:create|make|open)\s+(?:a\s+)?new\s+(?:document|window|tab)\b", command):
         required.add("PRESS_CONTROL")
     if not web_search and re.search(r"\b(?:search|find|locate)\b", command):
-        required.add("SEARCH")
+        # "open youtube and search for X" searches the site it opened, not Finder.
+        required.add("SEARCH_WEB" if web_open else "SEARCH")
     if re.search(r"\bselect\b", command):
         required.add("SELECT_ITEM")
     if not web_open and re.search(r"\bopen\s+(?:it|this|that|the\s+(?:file|result)|[\w.-]+\.[a-z0-9]+)\b", command):
