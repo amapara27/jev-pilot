@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime
 import json
 from pathlib import Path
@@ -18,7 +18,7 @@ import ApplicationServices as AX
 from AppKit import NSWorkspace
 from Foundation import NSUserDefaults
 
-from app import decision as decision_module
+from app import decision as decision_module, runtime as runtime_module
 from app.agent_control import AGENTS
 from app.generic import KINDS as GENERIC_KINDS
 from app.app_catalog import APP_ALIASES
@@ -64,6 +64,7 @@ class RecordingDesktop(MacDesktop):
     drift_error = None
     dispatching = False
     only_pid = None
+    effect_at = None  # when the last native effect returned: the user-visible "time to effect"
 
     def snapshot(self):
         """Refuse any process except the disposable browser, so the user's own tabs are never read or closed."""
@@ -110,12 +111,12 @@ class RecordingDesktop(MacDesktop):
         """Identify rechecks inside the real native executor."""
 
         bundle = action.parameters.get('bundle_identifier')
+        # Generic steps carry their effect kind in the verb; the same guards apply to them.
+        kind = GENERIC_KINDS[action.parameters['verb']] if action.kind == 'GENERIC' else action.kind
         if bundle in AGENTS.values():
             if (self.case.group != 'agents' and not self.case.id.startswith('generic.agents.')
                     and action.kind not in {'OPEN_APP', 'FOCUS_APP'}):
                 raise DesktopError("Unexpected agent effect.")
-            # Generic steps carry their effect kind in the verb; the same guards apply to them.
-            kind = GENERIC_KINDS[action.parameters['verb']] if action.kind == 'GENERIC' else action.kind
             if kind == 'KEYBOARD_ACTION' and not self.send_authorized:
                 raise DesktopError("Unapproved agent submission blocked by the harness.")
             if action.kind == 'GENERIC' and (kind == 'TYPE_TEXT' or kind == 'PRESS_CONTROL'
@@ -141,7 +142,7 @@ class RecordingDesktop(MacDesktop):
             expected = 'Explain this selection:\n' + SAMPLE if self.case.id.endswith('.selection') else 'Jev matrix hello'
             if action.parameters.get('text') != expected:
                 raise DesktopError("Unexpected agent prompt.")
-        if self.only_pid is not None and (action.kind not in {'FOCUS_FIELD', 'TYPE_TEXT', 'KEYBOARD_ACTION', 'PRESS_CONTROL',
+        if self.only_pid is not None and (kind not in {'FOCUS_FIELD', 'TYPE_TEXT', 'KEYBOARD_ACTION', 'PRESS_CONTROL',
                                                             'SCROLL', 'SEARCH_WEB', 'OPEN_WEBSITE'}
                                           or front_pid() != self.only_pid):
             raise DesktopError('The fixture cannot activate or dispatch outside its disposable browser.')
@@ -150,6 +151,7 @@ class RecordingDesktop(MacDesktop):
             super().execute(action)
         finally:
             self.dispatching = False
+            self.effect_at = monotonic()
 
 
 class RecordingClient(decision_module.TypeSafeClient):
@@ -419,7 +421,10 @@ def run_case(case: Case, fixtures, desktop, *, client=None):
             return row
         if case.policy == 'cancel':
             RecordingClient.on_request = lambda: (cancelled.append(monotonic()), stopping.set())
+        desktop.effect_at, goal_started = None, monotonic()
         report = run_goal(command, desktop, approve=approve, cancel_event=stopping, client=client)
+        row.update(goal_ms=round((monotonic() - goal_started) * 1_000),
+                   to_effect_ms=round((desktop.effect_at - goal_started) * 1_000) if desktop.effect_at else None)
         if cancelled:
             row['cancel_seconds'] = monotonic() - cancelled[0]
         row.update(outcome=report['outcome'], reason=report.get('reason', ''), sent=report['effect_sent'],
@@ -496,6 +501,9 @@ def main(argv=None):
     parser.add_argument('--list', action='store_true', help='Show inputs and expectations without touching the desktop.')
     parser.add_argument('--generic-loop', action='store_true', help='Add the generic-loop eval cases (generic.*).')
     parser.add_argument('--report', type=Path, default=ROOT / '.build/matrix.json')
+    parser.add_argument('--loop', choices=('auto', 'fast', 'generic'), default='auto',
+                        help='A/B: force every request through one loop (fast: no generic hand-off; generic: skip fast paths).')
+    parser.add_argument('--repeat', type=int, default=1, help='Run each selected case this many times in a row.')
     args = parser.parse_args(argv)
     try:
         selected = select(catalog() + (generic_cases() if args.generic_loop else []), args.selectors, args.report)
@@ -527,7 +535,10 @@ def main(argv=None):
     report = dict(started=datetime.now().astimezone().isoformat(), planned=[c.id for c in selected],
                   complete=False, runs=runs, summary={})
     try:
-        with preserve_clipboard(), patch.object(decision_module, 'TypeSafeClient', RecordingClient):
+        forced = {'auto': nullcontext(), 'fast': patch.object(runtime_module, 'run_generic', lambda report, *a, **k: report),
+                  'generic': patch.object(runtime_module, '_unrecognized', lambda goal, desktop: True)}[args.loop]
+        report['loop'] = args.loop
+        with preserve_clipboard(), forced, patch.object(decision_module, 'TypeSafeClient', RecordingClient):
             desktop = RecordingDesktop()
             fixtures = Fixtures()
             try:
@@ -535,8 +546,8 @@ def main(argv=None):
                     backup = args.report.with_suffix('.previous.json')
                     _save_report(backup, prior)
                 _save_report(args.report, report)
-                for i, case in enumerate(selected, 1):
-                    print(f"[{i}/{len(selected)}] {case.id}  {case.transcript}", flush=True)
+                for i, case in enumerate([c for c in selected for _ in range(max(1, args.repeat))], 1):
+                    print(f"[{i}/{len(selected) * max(1, args.repeat)}] {case.id}  {case.transcript}", flush=True)
                     with vocabulary_store():
                         row = run_case(case, fixtures, desktop)
                     runs.append(row)

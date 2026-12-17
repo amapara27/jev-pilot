@@ -45,6 +45,7 @@ class FakeText:
 class Decision:
     confidence: float = 0.99
     selected_candidate: object = None
+    probabilities: dict = None
 
     def to_dict(self):
         return {}
@@ -109,7 +110,7 @@ class Safety(unittest.TestCase):
         views = iter([view('com.apple.TextEdit', element('e0', 'Bold')), view('com.tinyspeck.slackmacgap', pid=2)])
         sent = []
         desktop = SimpleNamespace(execute=sent.append)
-        decision = Decision()
+        decision = Decision(probabilities={})
         with patch.object(generic, 'observe', lambda d: next(views)), \
                 patch.object(generic, 'decide', lambda *a, **k: ('PRESS', 'e0', 'none', {'none': {}}, decision)), \
                 patch.object(generic, 'digest', lambda *a: {}), \

@@ -145,8 +145,10 @@ class NativeWorkflows:
             web_roles = {'AXButton'}
         check_renderer = web_controls and bundle in CHROMIUM_CLICK_BROWSERS
         window_title = str(text.read(window, 'AXTitle') or '')[:240] if agent_click and window is not None else ''
-        limit = AGENT_NODE_LIMIT if agent_click else 2048 if web_controls else 256
-        deadline = monotonic() + (3 if web_controls else 1)
+        # Only web pages need the big budget; a native window's named control is within 256 nodes.
+        big = web_controls and (bundle in CLICK_BROWSERS or agent_click)
+        limit = AGENT_NODE_LIMIT if agent_click else 2048 if big else 256
+        deadline = monotonic() + (3 if big else 1)
         text.scan_deadline = deadline
         if titles and window is not None:
             windows = text.read(application, 'AXWindows') or ()

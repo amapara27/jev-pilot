@@ -165,6 +165,21 @@ class MacDesktop:
                       for app in self.workspace.runningApplications())
         return native, 'disagreed' if regular else 'panel'
 
+    def _renderer_ready(self, application, limit=400):
+        """The first link or button inside the focused window's page reports AXPress."""
+
+        queue, seen, read = [(self.text.read(application, 'AXFocusedWindow'), False)], 0, self.text.read
+        while queue and seen < limit:
+            node, web = queue.pop(0)
+            seen += 1
+            role = read(node, 'AXRole')
+            web = web or role == 'AXWebArea'
+            if web and role in {'AXLink', 'AXButton'}:
+                error, actions = self.text.ax.AXUIElementCopyActionNames(node, None)
+                return error == 0 and 'AXPress' in (actions or ())
+            queue.extend((child, web) for child in read(node, 'AXChildren') or ())
+        return False
+
     def enable_chromium_actions(self, application, pid):
         """Chromium can expose page labels before enabling its renderer actions."""
 
@@ -179,7 +194,10 @@ class MacDesktop:
                 break
             NSRunLoop.currentRunLoop().runUntilDate_(NSDate.dateWithTimeIntervalSinceNow_(0.05))
         else:
-            NSRunLoop.currentRunLoop().runUntilDate_(NSDate.dateWithTimeIntervalSinceNow_(2.25))
+            # The renderer publishes labels before actions; wait until a page control offers AXPress (2.25 s cap).
+            deadline = monotonic() + 2.25
+            while not self._renderer_ready(application) and monotonic() < deadline:
+                NSRunLoop.currentRunLoop().runUntilDate_(NSDate.dateWithTimeIntervalSinceNow_(0.1))
         front = self.frontmost()
         if front is None or int(front.processIdentifier()) != pid:
             raise DesktopError('The browser changed while preparing Accessibility actions. No action was sent.')

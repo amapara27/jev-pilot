@@ -84,8 +84,12 @@ def video(f, *, playing=True):
 
 
 def exit_full_screen(f):
-    if 'exit full screen' in player():
+    # The player's label can lag the full-screen switch, so always press Escape and wait until it's really out.
+    for _ in range(3):
         keys('key code 53')
+        if wait_for(lambda: ('exit full screen' not in player(), None), 3)[0]:
+            break
+    sleep(1)  # the full-screen space animates closed before the next case's window is usable
 
 
 def generic_page(f, event):

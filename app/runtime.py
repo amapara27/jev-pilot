@@ -160,6 +160,8 @@ def prepare_draft(goal, desktop, submit, *, model, client):
     """Observe on the caller's AppKit thread and submit only the provider work."""
 
     key = goal.strip().casefold().rstrip('.!?')
+    if eligible(goal) and _unrecognized(goal, desktop):
+        return None  # the generic loop takes it; a fast-path draft would be a wasted request
     if (not goal.strip() or blocked_goal(goal) or key in LOCAL or key in SELECTIONS or LEARN.fullmatch(goal)
             or vocabulary(goal) != goal or 'what can i say here'.startswith(key)
             or getattr(desktop, 'numbers', None) or re.match(r'(?i)(?:click|choose|press|tap|learn)\b', goal)):
@@ -233,11 +235,38 @@ def run_goal(goal: str, desktop: object, **options) -> dict[str, object]:
         step['verified'] for step in report['steps'] if step['effect_sent'])
     if not simple or not (first or fallback):
         return report
-    started = perf_counter()
+    started = stage = perf_counter()
+
+    def timing(name):
+        # Per-stage generic costs (observe, settle, jev, approval, execution, verify), summed across steps.
+        nonlocal stage
+        now = perf_counter()
+        key = 'generic_' + name
+        report['timings_ms'][key] = report['timings_ms'].get(key, 0) + round((now - stage) * 1_000)
+        stage = now
+
+    jev = _ask(options.get('model', 'jev-latest'), options.get('client'))
+    cancel = options.get('cancel_event')
+
+    def ask(state, questions):
+        # On the Jev worker, pumping the caller's panel, so voice Stop and the status panel stay live.
+        future = _JEV_WORKER.submit(jev, state, questions)
+        try:
+            while not future.done() and not (cancel is not None and cancel.is_set()):
+                if options.get('idle') is not None:
+                    options['idle']()
+                wait((future,), timeout=0.05)
+        finally:
+            if options.get('idle_end') is not None:
+                options['idle_end']()
+        if not future.done():
+            raise KeyboardInterrupt
+        return future.result()
+
     try:
-        run_generic(report, vocabulary(goal), desktop, ask=_ask(options.get('model', 'jev-latest'), options.get('client')),
+        run_generic(report, vocabulary(goal), desktop, ask=ask,
                     approve=options.get('approve', lambda _: False), cancel_event=options.get('cancel_event'),
-                    auto_approve_basic=options.get('auto_approve_basic', False))
+                    auto_approve_basic=options.get('auto_approve_basic', False), timing=timing)
     except (DesktopError, JevCallError, ConfigurationError, SemanticError, TextInputError) as error:
         if isinstance(error, TextInputError) and report['steps']:
             report['steps'][-1]['effect_sent'] = error.effect_sent

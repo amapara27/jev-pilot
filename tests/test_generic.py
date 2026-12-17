@@ -65,6 +65,18 @@ class Generic(unittest.TestCase):
         self.assertEqual(action.parameters['url'], 'https://www.google.com/search?q=python+decorators')
         self.assertEqual(policy(action, 0.95), 'allow')
 
+    def test_fewer_requests(self):
+        # Nothing left to choose after a verified step: DONE without a request.
+        client = Client()
+        verb, *_, decision = decide('make it bold', {**VIEW, 'elements': []}, [{'verb': 'PRESS'}], ['GENERIC_PRESS'],
+                                    client, {}, withheld={'KEY'})
+        self.assertEqual((verb, decision, client.sent), ('DONE', None, None))
+        # The first request also asks whether the chosen step finishes the request; it rides along, never gates.
+        client = Client(verb='PRESS', target_PRESS='e0', finishes='done_after')
+        verb, target, *_, decision = decide('pause the video', VIEW, [], [], client, {})
+        self.assertEqual((verb, target, decision.probabilities['finishes']['done_after']), ('PRESS', 'e0', 1.0))
+        self.assertNotIn('finishes', decision.factor_confidences)
+
     def test_request_parsing(self):
         self.assertEqual((ordinal('click the second one'), ordinal('scroll to the top')), (2, None))
         self.assertTrue(eligible('click the second one'))

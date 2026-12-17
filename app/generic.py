@@ -43,6 +43,7 @@ SETTLE_PAGE_SECONDS = 6.0
 MAX_SLIDER_STEPS = 20
 MAX_SCROLLABLES = 8
 SCROLL_PIXELS, SCROLL_EVENTS, SCROLL_MARKS = 120, 5, 800
+SCROLL_FRACTION = 0.2  # of a normalized scroll bar per scroll step
 TYPING = re.compile(r"\b(?:type|write|enter|fill|put|insert|dictate|call(?:ed)?|name(?:d)?|rename)\b", re.I)
 # Addresses never leave the Mac: "Settings for example.com…" is sent as "Settings for this site…".
 HOSTS = re.compile(r"https?://\S*|(?:https?://)?(?:[\w-]+\.)+(?:com|org|net|io|dev|app|edu|gov|co|ai|localhost|me|tv|uk|us)\b(?::\d+)?(?:/\S*)?", re.I)
@@ -484,7 +485,13 @@ def decide(goal, view, history, verified_steps, ask, apps, elements=None, withhe
              'OPEN_APP': _named_apps(goal, apps, view['bundle']),
              'DONE': ['none'] if verified_steps else [], 'UNSUPPORTED': ['none']}
     verbs = {verb: VERBS[verb] for verb, ids in heads.items() if ids and verb not in withheld}
+    if history and set(verbs) <= {'DONE', 'UNSUPPORTED'}:
+        return 'DONE', 'none', 'none', payloads, None  # every answer would complete; no request is needed
     questions = {'verb': Choice(instructions=GUIDE + 'Select the next verb.', criteria=verbs),
+                 'finishes': Choice(
+                     instructions='Assume the step you choose succeeds as described. Is the whole request then done?',
+                     criteria={'done_after': 'Nothing the request asks for would be left after this step.',
+                               'more_after': 'Some part of the request would still be left after this step.'}),
                  **({'progress': Choice(
                      instructions='Compare the request with desktop_state.history. Is anything the request asks for still not done?',
                      criteria={'done': 'Every part of the request already happened in history.',
@@ -503,6 +510,8 @@ def decide(goal, view, history, verified_steps, ask, apps, elements=None, withhe
     response, answers, latency = _request(ask, state, questions)
     selected, probabilities, confidences = {}, {}, {}
     verb, probabilities['operation'], confidences['operation'] = _validate_answer(answers['verb'], questions['verb'].criteria, {})
+    # Kept as a probability only: it ends the loop early after a verified step, never authorizes one.
+    _, probabilities['finishes'], _ = _validate_answer(answers['finishes'], questions['finishes'].criteria, {})
     if history:
         # A separate yes/no on completion; as one verb among many, DONE is chosen too rarely.
         progress, probabilities['progress'], _ = _validate_answer(answers['progress'], questions['progress'].criteria, {})
@@ -634,7 +643,8 @@ def execute(desktop, action):
             front_window is not None and text.equal(front_window, element.window)):
         raise TextInputError('Another window or sheet came in front of the chosen element; no effect was sent.')
     if verb in {'SCROLL_UP', 'SCROLL_DOWN'}:
-        _wheel(desktop, element, 1 if verb == 'SCROLL_UP' else -1)
+        if not _scroll_bar(text, element, -1 if verb == 'SCROLL_UP' else 1):
+            _wheel(desktop, element, 1 if verb == 'SCROLL_UP' else -1)
         return
     if verb == 'TYPE':
         _type(desktop, element, parameters['text'])
@@ -720,6 +730,20 @@ def _type(desktop, element, words):
         sleep(0.05)
 
 
+def _scroll_bar(text, element, direction):
+    """Move the area's own vertical scroll bar (WebKit and AppKit expose one); False when there is none to set."""
+
+    area = element.element
+    if text.read(area, 'AXRole') != 'AXScrollArea':
+        area = text.read(area, 'AXParent')
+    bar = text.read(area, 'AXVerticalScrollBar') if area is not None else None
+    value = text.read(bar, 'AXValue') if bar is not None else None
+    if not isinstance(value, float) or not 0 <= value <= 1 or not text.settable(bar, 'AXValue'):
+        return False
+    target = min(max(value + direction * SCROLL_FRACTION, 0.0), 1.0)
+    return target != value and text.ax.AXUIElementSetAttributeValue(bar, 'AXValue', target) == 0
+
+
 def _wheel(desktop, element, direction):
     """Wheel events at the area's centre; the pointer does not move, and only the front window is under that point."""
 
@@ -737,6 +761,20 @@ def _wheel(desktop, element, direction):
         q.CGEventSetLocation(event, center)
         q.CGEventPost(q.kCGHIDEventTap, event)
         sleep(0.02)
+
+
+def _text_sizes(text, page, count=3):
+    """Sizes of the page's first few texts."""
+
+    sizes, pending = [], deque([(page, 0)])
+    while pending and len(sizes) < count:
+        node, depth = pending.popleft()
+        if text.read(node, 'AXRole') == 'AXStaticText':
+            size = text.read(node, 'AXSize')
+            sizes.append(str(size))
+        elif depth < 12:
+            pending.extend((child, depth + 1) for child in (text.read(node, 'AXChildren') or ())[:40])
+    return tuple(sizes)
 
 
 def _scroll_mark(desktop, view, element):
@@ -785,6 +823,8 @@ def digest(desktop, view, element=None):
                             for name in ('AXValue', 'AXSelected', 'AXExpanded'))
     if element is not None and 'SCROLL_UP' in element.verbs:
         facts['scroll'] = _scroll_mark(desktop, view, element)
+    if view['pages']:
+        facts['layout'] = _text_sizes(text, view['pages'][0])  # zoom changes text sizes, not the window
     if element is not None:
         node = element.element
         facts['target'] = tuple(str(text.read(node, name))[:200] for name in
@@ -828,18 +868,22 @@ def _loaded(desktop, view):
         sleep(0.2)
 
 
-def _settled(desktop, view):
-    """After a page, window or app change, rescan until the element count holds across two scans."""
+def _settled(desktop, view, useful=lambda view: frozenset()):
+    """After a page, window or app change, rescan until what the next step could use holds across two scans.
+
+    Busy pages (YouTube, Google) keep adding nodes, so the total count rarely holds; the elements the request
+    designates do. With none designated yet, the total count decides, as before.
+    """
 
     deadline = monotonic() + SETTLE_PAGE_SECONDS
-    count = len(view['elements'])
+    count, keys = len(view['elements']), useful(view)
     while monotonic() < deadline:
         sleep(0.3)
         view = observe(desktop)
-        latest = len(view['elements'])
-        if latest and latest == count:
+        latest, fresh = len(view['elements']), useful(view)
+        if fresh and fresh == keys or latest and latest == count:
             return view
-        count = latest
+        count, keys = latest, fresh
     return view
 
 
@@ -863,18 +907,26 @@ def run(report, goal, desktop, *, ask, approve, cancel_event=None, auto_approve_
     # The fast path's typed span is in the field already; the first generic step may not type it again.
     typed = any(s.get('verified') and s['decision']['semantic']['operation'] == 'TYPE_TEXT' for s in report['steps'])
     app_pid = None  # the loop acts only in the app it started in, or one its own step opened
+
+    def useful(view):
+        # What the next step could be offered: designated and new since the last step (the offer filter below).
+        return frozenset(e.key for e in view['elements'] if (designated(goal, e, position) or 'TYPE' in e.verbs
+                                                            and e.state.get('focused')) and e.key not in before_keys)
+
     area_confidence = None
     for _ in range(MAX_STEPS):
         if cancel_event is not None and cancel_event.is_set():
             report.update(outcome='cancelled', reason='Stopped before the next desktop effect; completed effects remain.')
             return report
         view = observe(desktop)
+        if timing:
+            timing('observe')
         if any(desktop.text.read(page, 'AXLoaded') is False for page in view['pages']):
             # A page still loading has no listeners yet; presses on it do nothing.
             _loaded(desktop, view)
-            view = _settled(desktop, observe(desktop))
+            view = _settled(desktop, observe(desktop), useful)
         elif history and {'url', 'title', 'windows', 'pid'} & set(history[-1]['changed']):
-            view = _settled(desktop, view)
+            view = _settled(desktop, view, useful)
         if app_pid is None:
             app_pid = view['pid']
         elif view['pid'] != app_pid:
@@ -882,11 +934,13 @@ def run(report, goal, desktop, *, ask, approve, cancel_event=None, auto_approve_
             return report
         view['elements'] = [e for e in view['elements'] if e.key not in done]
         desktop.generic_view = view
+        if timing:
+            timing('settle')
         report.setdefault('generic_observations', []).append(view['diagnostics'])
         verified_steps = [s['decision']['semantic']['operation'] for s in report['steps'] if s['verified']]
         elements = None
         if position is not None and not history and not any(e.state.get('position') == position for e in view['elements']):
-            view = _settled(desktop, view)  # a request that points at a result waits for the results to load
+            view = _settled(desktop, view, useful)  # a request that points at a result waits for the results to load
         # After a page change, what the step opened is in the page; a renamed tab button is not new.
         navigated = bool(history) and view['browser'] and 'url' in history[-1]['changed']
         pointing = position is not None and any(e.state.get('position') == position for e in view['elements'])
@@ -919,6 +973,10 @@ def run(report, goal, desktop, *, ask, approve, cancel_event=None, auto_approve_
                                                            | ({'TYPE'} if typed else set()),
                                                            area_confidence=area_confidence)
         typed, area_confidence = False, None
+        if decision is None:
+            report.update(outcome='completed', verified=True, completion_scope='generic_effects',
+                          reason='Nothing further could be done after the observed effects; exact completion is not proven.')
+            return report
         step = {'index': len(report['steps']) + 1, 'decision': decision.to_dict(), 'effect_sent': False,
                 'verified': False, 'generic': True}
         report['steps'].append(step)
@@ -945,6 +1003,8 @@ def run(report, goal, desktop, *, ask, approve, cancel_event=None, auto_approve_
         if verdict == 'deny':
             report.update(outcome='blocked', reason='This action is outside the local safety boundary.')
             return report
+        if timing:
+            timing('safety')
         if verdict == 'confirm' and not approve(action):
             report.update(outcome='incomplete' if history else 'rejected',
                           reason='Not approved; no further effect was sent.' if history else 'Not approved; no effect was sent.')
@@ -955,12 +1015,17 @@ def run(report, goal, desktop, *, ask, approve, cancel_event=None, auto_approve_
         before_focus = {e.key for e in view['elements'] if e.state.get('focused')}
         report['effect_sent'] = step['effect_sent'] = True
         report['verified'] = False
+        if timing:
+            timing('approval')
         desktop.execute(action)
-        verified, what = changed(desktop, view, element, before, cancel_event)
+        if timing:
+            timing('execution')
+        # Typing already checked the field's exact value; other steps look for any observed change.
+        verified, what = (True, ['typed']) if verb == 'TYPE' else changed(desktop, view, element, before, cancel_event)
         step.update(verified=verified, verification={'reason': 'generic_effect' if verified else 'no_change', 'changed': what})
         report['verified'] = verified
         if timing:
-            timing('execution')
+            timing('verify')
         if 'pid' in what and not (verb in {'OPEN_APP', 'OPEN_SEARCH', 'NEW_TAB'} or element is not None and element.role == 'AXLink'):
             # Another app came forward on its own (or the user switched); its change is not this step's effect.
             step.update(verified=False, verification={'reason': 'front_app_changed', 'changed': what})
@@ -974,6 +1039,12 @@ def run(report, goal, desktop, *, ask, approve, cancel_event=None, auto_approve_
         history.append({'verb': verb, 'target': (element.label if element else target), 'did': _summary(verb, target, action),
                         'changed': what})
         done.add(element.key if element else verb if verb in {'OPEN_SEARCH', 'OPEN_APP'} else target)
+        # Typed text often still needs committing (Enter in a rename box), so typing always gets the "done?" check.
+        if verb != 'TYPE' and decision.probabilities.get('finishes', {}).get('done_after', 0) >= CONFIDENT:
+            # Jev said this step would finish the request, and it took effect: skip the re-scan and the "done?" request.
+            report.update(outcome='completed', verified=True, completion_scope='generic_effects',
+                          reason='Jev expected this step to finish the request and it took effect; exact completion is not proven.')
+            return report
         if element is not None and 'position' in element.state:
             # "the second one" names exactly one target; acting on it completes the request.
             report.update(outcome='completed', verified=True, completion_scope='generic_effects',
