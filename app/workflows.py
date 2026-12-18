@@ -386,12 +386,9 @@ class NativeWorkflows:
         if target.role == 'AXWindow':
             error = ax.AXUIElementPerformAction(target.element, 'AXRaise')
         elif action.kind == "SEARCH":
-            q = self.text.quartz
-            if not q.CGPreflightPostEventAccess() or not self.text.settable(target.element, 'AXFocused'):
-                raise TextInputError('Finder search cannot receive focus or Return; no query was entered.')
-            events = [q.CGEventCreateKeyboardEvent(None, 36, down) for down in (True, False)]
-            if any(event is None for event in events):
-                raise TextInputError('macOS could not create Finder search Return events.')
+            if not self.text.settable(target.element, 'AXFocused'):
+                raise TextInputError('Finder search cannot receive focus; no query was entered.')
+            submit = self.text.key(target.pid, 36)  # prepared first, so a denied key enters no query
             error = ax.AXUIElementSetAttributeValue(target.element, 'AXFocused', True)
             if error:
                 raise TextInputError('Finder search could not receive focus.', effect_sent=True)
@@ -399,12 +396,7 @@ class NativeWorkflows:
             application = self.text.application(target.pid)
             if error or not guard() or not self.text.equal(self.text.read(application, 'AXFocusedWindow'), target.window) or not self.text.equal(self.text.read(application, 'AXFocusedUIElement'), target.element) or self.text.read(target.element, 'AXValue') != action.parameters['text']:
                 raise TextInputError('Finder search changed before submission; Return was not sent.', effect_sent=True)
-            for event in events:
-                q.CGEventSetFlags(event, 0)
-            try:
-                q.CGEventPostToPid(target.pid, events[0])
-            finally:
-                q.CGEventPostToPid(target.pid, events[1])
+            submit()
         elif action.kind == "SELECT_ITEM":
             error = ax.AXUIElementSetAttributeValue(target.element, "AXSelected", True)
         else:

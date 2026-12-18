@@ -7,6 +7,7 @@ import app.generic as generic
 from app.generic import Element, _private, _type, _unchanged, build_action, named, policy
 from app.models import ActionCandidate
 from app.runtime import goal_report
+from app.semantics import SemanticMenu
 from app.safety import COMMITTING_LABEL, disposition, requires_confirmation
 from app.text_input import TextInputError
 
@@ -115,10 +116,63 @@ class Safety(unittest.TestCase):
                 patch.object(generic, 'decide', lambda *a, **k: ('PRESS', 'e0', 'none', {'none': {}}, decision)), \
                 patch.object(generic, 'digest', lambda *a: {}), \
                 patch.object(generic, 'changed', lambda *a: (True, ['target'])), \
+                patch.object(generic, 'proof', lambda *a: None), \
                 patch.object(generic, '_apps', lambda *a: {}):
             report = generic.run(goal_report('make it bold'), 'make it bold', desktop, ask=None, approve=lambda a: True)
         self.assertEqual((report['outcome'], len(sent)), ('incomplete', 1))
         self.assertIn('front app changed', report['reason'])
+
+
+    def test_the_pressed_element_comes_from_the_scan_jev_saw(self):
+        # The page shows placeholders, then its results; e0 is a different control in each scan.
+        result = element('e0', 'Big Buck Bunny', 'AXLink')
+        result.state['position'] = 1
+        early, late = view('com.apple.Safari', element('e0', 'Subscribe')), view('com.apple.Safari', result)
+        early['pages'] = late['pages'] = [object()]
+        views, pressed = iter([early, early, early, late, late, late]), []
+        desktop = SimpleNamespace(text=SimpleNamespace(read=lambda node, name: None))
+        desktop.execute = lambda action: pressed.append(next(
+            e.label for e in desktop.generic_view['elements'] if e.id == action.parameters['element_id']))
+        answer = ('PRESS', 'e0', 'none', {'none': {}}, Decision(probabilities={}))
+        with patch.object(generic, 'observe', lambda d: next(views)), patch.object(generic, 'decide', lambda *a, **k: answer), \
+                patch.object(generic, 'digest', lambda *a: {}), patch.object(generic, 'proof', lambda *a: None), \
+                patch.object(generic, 'changed', lambda *a: (True, ['url'])), patch.object(generic, '_apps', lambda *a: {}), \
+                patch.object(generic, 'sleep', lambda s: None):
+            generic.run(goal_report('play the first video'), 'play the first video', desktop, ask=None, approve=lambda a: True)
+        self.assertEqual(pressed, ['Big Buck Bunny'])
+
+    def test_a_request_that_was_entirely_the_query_ends_there(self):
+        for goal, query, outcome in (("what's the weather", "what's the weather", 'completed'),
+                                     ("what's the weather", 'the weather', 'incomplete'),
+                                     ('play lofi beats', 'play lofi beats', 'incomplete')):
+            # A second observation would find another app in front, which stops the loop as incomplete.
+            views = iter([view('com.apple.Safari'), view('com.tinyspeck.slackmacgap', pid=2)])
+            desktop = SimpleNamespace(execute=lambda action: None, default_browser=lambda: 'com.apple.Safari')
+            answer = ('OPEN_SEARCH', 'site_google', 'span', {'span': {'text': query}}, Decision(probabilities={}))
+            with patch.object(generic, 'observe', lambda d: next(views)), patch.object(generic, 'decide', lambda *a, **k: answer), \
+                    patch.object(generic, 'digest', lambda *a: {}), patch.object(generic, 'proof', lambda *a: None), \
+                    patch.object(generic, 'changed', lambda *a: (True, ['target'])), patch.object(generic, '_apps', lambda *a: {}):
+                report = generic.run(goal_report(goal), goal, desktop, ask=None, approve=lambda a: True)
+            self.assertEqual(report['outcome'], outcome)
+
+
+    def test_a_result_named_by_position_opens_without_asking(self):
+        def verdict(goal, label, url):
+            target = {'scope': 'control', 'label': label, 'url': url, 'in_web': True, 'bundle_identifier': 'com.apple.Safari'}
+            menu = SemanticMenu(goal, {'none': {}, 'link': target}, {'none': {}})
+            return disposition(menu.resolve('PRESS_CONTROL', 'link', 'none')[1], 0.95)
+
+        self.assertEqual(verdict('open the first result', 'Alan Turing', 'https://example.org/turing'), 'allow')
+        self.assertEqual(verdict('open the first result', 'Sign out', 'https://example.org/'), 'confirm')
+        self.assertEqual(verdict('open the first result', 'Account', 'https://example.org/logout'), 'confirm')
+        self.assertEqual(verdict('open the page', 'Alan Turing', 'https://example.org/turing'), 'confirm')
+        # The generic loop agrees, even when Jev is unsure; other unsure steps and risky links still ask.
+        for goal, label, expected in (('open the first result', 'Alan Turing', 'allow'), ('open the first result', 'Sign out', 'confirm'),
+                                      ('open the second result', 'Second thing', 'confirm')):
+            link = element('e0', label, 'AXLink')
+            link.state['position'] = 1
+            action = build_action(goal, 'PRESS', 'e0', None, view('com.apple.Safari', link), None, {})
+            self.assertEqual(generic.judge(goal, link, action, 0.6), expected)
 
 
 if __name__ == '__main__':

@@ -1,9 +1,17 @@
+from contextlib import redirect_stdout
+import io
+import json
+from pathlib import Path
+import tempfile
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from app.generic import Element, amount, build_action, decide, eligible, named, ordinal, policy, site_url, spans
 from app.semantics import extract_payloads, required_workflow_operations
-from app.runtime import _unrecognized
+from app.runtime import route
+from app import generic, runtime
+from scripts import replay
 
 
 def answer(choice, criteria, confidence=0.95):
@@ -77,6 +85,52 @@ class Generic(unittest.TestCase):
         self.assertEqual((verb, target, decision.probabilities['finishes']['done_after']), ('PRESS', 'e0', 1.0))
         self.assertNotIn('finishes', decision.factor_confidences)
 
+    def test_recorded_decision_replays(self):
+        client = Client(verb='PRESS', target_PRESS='e0')
+
+        def request(state, questions, **_):
+            return client(state, questions)
+
+        with tempfile.TemporaryDirectory() as folder, patch('scripts.replay.request_choices', request):
+            path = Path(folder) / 'run.jsonl'
+            with replay.recording(path, SimpleNamespace(group='generic', id='generic.media.pause')):
+                ask = lambda state, questions: runtime.request_choices(state, questions)
+                generic.decide('pause the video', VIEW, [], [], ask, {})
+            record = json.loads(path.read_text())
+            self.assertEqual(record['result'], {'step': 'PRESS', 'target': 'e0', 'text': None, 'safety': 'allow'})
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(replay.main([str(path)]), 0)
+                with patch.object(generic, 'policy', lambda *a, **k: 'confirm'):
+                    self.assertEqual(replay.main([str(path)]), 1)  # a safety change shows up
+            with replay.recording(path, SimpleNamespace(group='agents', id='agents.codex.draft')):
+                generic.decide('pause the video', VIEW, [], [], client, {})
+            self.assertEqual(len(path.read_text().splitlines()), 1)  # private chats are never recorded
+
+    def test_exact_checks(self):
+        # A tiny accessibility tree: an app whose window holds two tabs, plus a slider and an unfamiliar button.
+        tabs = [{'AXRole': 'AXRadioButton', 'AXSubrole': 'AXTabButton', 'AXValue': n == 0} for n in range(2)]
+        window = {'AXRole': 'AXWindow', 'AXChildren': tabs}
+        text = SimpleNamespace(read=lambda node, name: (node or {}).get(name), application=lambda pid: {'AXFocusedWindow': window})
+        desktop = SimpleNamespace(text=text)
+
+        def check(verb, node, role='AXMenuItem', label=''):
+            return generic.proof(desktop, VIEW, verb, Element('e', role, label, '', (), 1, '', node, window), None)
+
+        new, following = check('PRESS', {}, label='File › New Tab'), check('PRESS', {}, label='Window › Show Next Tab')
+        window['AXTitle'] = 'Something else changed'
+        self.assertFalse(new() or following())  # the old "anything changed" rule would have passed
+        tabs[0]['AXValue'], tabs[1]['AXValue'] = False, True
+        self.assertTrue(following())
+        tabs.append(dict(tabs[0]))
+        self.assertTrue(new())
+        slider = {'AXValue': 30.0}
+        back = check('DECREMENT', slider, 'AXSlider')
+        slider['AXValue'] = 31.0  # the video simply played on
+        self.assertFalse(back())
+        slider['AXValue'] = 20.0
+        self.assertTrue(back())
+        self.assertIsNone(check('PRESS', {}, 'AXButton', 'Subscribe'))
+
     def test_request_parsing(self):
         self.assertEqual((ordinal('click the second one'), ordinal('scroll to the top')), (2, None))
         self.assertTrue(eligible('click the second one'))
@@ -91,11 +145,12 @@ class Generic(unittest.TestCase):
     def test_routing(self):
         finder = SimpleNamespace(frontmost=lambda: SimpleNamespace(bundleIdentifier=lambda: 'com.apple.finder'))
         safari = SimpleNamespace(frontmost=lambda: SimpleNamespace(bundleIdentifier=lambda: 'com.apple.Safari'))
-        self.assertTrue(_unrecognized('pause the video', safari))
-        self.assertTrue(_unrecognized('search for best pizza near me', safari))
-        self.assertFalse(_unrecognized('search for jevneedle', finder))
-        self.assertFalse(_unrecognized('copy', safari))
-        self.assertFalse(_unrecognized('delete this note', safari))
+        for goal, front, expected in (
+                ('pause the video', safari, 'generic'), ('search for best pizza near me', safari, 'generic'),
+                ('search for jevneedle', finder, 'fast'), ('copy', safari, 'fast'), ('next tab', safari, 'fast'),
+                ('click save', safari, 'click'), ('click the second one', safari, 'fast'),
+                ('show numbers', safari, 'local'), ('delete this note', safari, 'blocked'), ('', safari, 'fast')):
+            self.assertEqual(route(goal, front), expected, goal)
         self.assertIn('destination=the+airport', site_url('directions', 'the airport'))
 
 

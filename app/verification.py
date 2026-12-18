@@ -48,7 +48,7 @@ def verify_action(desktop: object, action: ActionCandidate, before: object, time
     """Wait for preparation readiness or the exact effect, without replaying dispatch."""
 
     expected_bundle = action.parameters["bundle_identifier"]
-    agent = getattr(desktop, 'agent_bundle', None) == expected_bundle
+    agent = desktop.request.agent_bundle == expected_bundle
     original = None
     expected_value = expected_caret = None
     if action.kind in {"TYPE_TEXT", "FOCUS_FIELD"}:
@@ -149,8 +149,8 @@ def verify_action(desktop: object, action: ActionCandidate, before: object, time
                 current = next((item for item in state.workflow_targets if item.id == previous.id), None)
                 application = desktop.text.application(previous.pid)
                 same_window = desktop.text.equal(desktop.text.read(application, 'AXFocusedWindow'), previous.window)
-                if previous.conversation and (getattr(desktop, 'title_request', None)
-                        or getattr(desktop, 'number_request', None)):
+                if previous.conversation and (desktop.request.title
+                        or desktop.request.number):
                     title = str(desktop.text.read(previous.window, 'AXTitle') or '').casefold()
                     name = previous.label.casefold()
                     apps = ('claude',) if expected_bundle == AGENTS['claude'] else ('codex', 'chatgpt')

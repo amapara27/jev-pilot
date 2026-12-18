@@ -25,6 +25,24 @@ class ActionCandidate:
         return asdict(self)
 
 
+@dataclass
+class Request:
+    """What one spoken request asks for, rebuilt per request so nothing leaks into the next one."""
+
+    commands: list = field(default_factory=list)  # explicit keyboard, menu and scroll commands, in spoken order
+    agent_bundle: str | None = None
+    field: Any = None  # parsed "type X in the Y field", and so on for title, result and number
+    title: Any = None
+    result: Any = None
+    number: Any = None
+    browser_click: Any = None
+    named_click: bool = False
+    numbering: bool = False
+    commands_only: bool = False
+    layout_index: int = 0
+    local_prompt: str | None = None  # private text substituted at the native boundary, never sent to Jev
+
+
 @dataclass(frozen=True, slots=True)
 class JevDecision:
     """Stores validated semantic factors and any locally executable action."""

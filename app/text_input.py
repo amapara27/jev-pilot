@@ -416,6 +416,24 @@ class NativeText:
         if error != 0:
             raise TextInputError(f"macOS did not confirm field focus (AX error {error}).", effect_sent=True)
 
+    def key(self, pid: int, code: int, flags: int = 0) -> Callable[[], None]:
+        """Prepare one key press; the returned function sends it. Every named key goes through here."""
+
+        if not self.quartz.CGPreflightPostEventAccess():
+            raise TextInputError('macOS denied event-posting permission.')
+        events = [self.quartz.CGEventCreateKeyboardEvent(None, code, down) for down in (True, False)]
+        if any(event is None for event in events):
+            raise TextInputError('macOS could not create paired keyboard events.')
+        for event in events:
+            self.quartz.CGEventSetFlags(event, flags)
+
+        def send():
+            try:
+                self.quartz.CGEventPostToPid(pid, events[0])
+            finally:
+                self.quartz.CGEventPostToPid(pid, events[1])  # never leave a key held down
+        return send
+
     def insert(self, target: TextField, text: str, guard: Callable[[], bool], *, empty_value=False) -> None:
         """Replace AXSelectedText or send paired Unicode events, never replay errors."""
 

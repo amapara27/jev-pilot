@@ -13,7 +13,7 @@ from Foundation import NSDate, NSRunLoop, NSBundle, NSURL
 
 from .commands import SELECT_FILE, normalized_label
 from .targeting import display_numbers, numbered_item, scoped_menu
-from .models import ActionCandidate
+from .models import ActionCandidate, Request
 from .agent_control import AGENTS, agent_prompt, empty_message, message_field, message_matches
 from .window_layout import layout_steps
 from .decision import MAX_CHOICE_OPTIONS
@@ -25,7 +25,7 @@ from .app_catalog import APP_ALIASES, APPLICATION_ROOTS, discover_applications
 from .web_navigation import (SITE_NAMES, BROWSER_BUNDLES, CHROMIUM_CLICK_BROWSERS, CLICK_BROWSERS, SEARCH_SITES, WEB_OPERATIONS,
                              browser_url, normalize_web_url)
 from .generic import execute as generic_execute
-from .interactions import QUOTES, NativeInteractions, InteractionTarget, WINDOW_COMMANDS, TEXT_COMMANDS
+from .interactions import QUOTES, NativeInteractions, InteractionTarget, TAB_COMMANDS, WINDOW_COMMANDS, TEXT_COMMANDS
 
 # Apps with built-in spoken aliases stay offered (typing and Notes flows need them); other installed apps stay local.
 STOCK_APPS = {bundle for _, bundle, _ in APP_ALIASES}
@@ -72,9 +72,15 @@ def _app_dict(app: AppState) -> dict[str, object]:
 class DesktopError(RuntimeError):
     """A safe-to-display local macOS action or observation failure."""
 
+    def __init__(self, message, *, handoff=False):
+        super().__init__(message)
+        self.handoff = handoff  # nothing was found or sent, so the generic loop may try
+
 
 class MacDesktop:
     """Ground AX editors locally and execute only fresh, validated app/text effects."""
+
+    request = Request()  # replaced at the start of every request
 
     def __init__(self, *, workspace=None, text=None, application_roots=APPLICATION_ROOTS) -> None:
         self.workspace = workspace if workspace is not None else NSWorkspace.sharedWorkspace()
@@ -219,10 +225,10 @@ class MacDesktop:
         if trusted:
             application = self.text.application(active.pid)
             if (front_app_check == 'agreed' and active.bundle_id in CHROMIUM_CLICK_BROWSERS
-                    and (getattr(self, 'named_click', False) or getattr(self, 'field_request', None)
-                         or getattr(self, 'agent_bundle', None) == active.bundle_id
+                    and (self.request.named_click or self.request.field
+                         or self.request.agent_bundle == active.bundle_id
                          # Without it Chromium's text bounds fall back to the page origin; scrolls are proven by them.
-                         or any(command.startswith('scroll_') for command in getattr(self, 'interaction_commands', ())))):
+                         or any(command.startswith('scroll_') for command in self.request.commands))):
                 self.enable_chromium_actions(application, active.pid)
             if active.bundle_id in AGENTS.values() and getattr(self, '_electron_pid', None) != active.pid:
                 # Some Electron versions already expose the tree and reject this optional hint.
@@ -236,22 +242,21 @@ class MacDesktop:
             if error != 0:
                 window = None
             focused = window is not None
-            if focused:
-                self.text.scan_composer = getattr(self, 'agent_bundle', None) == active.bundle_id
-                self.text.scan_forms = bool(getattr(self, 'field_request', None) or getattr(self, 'numbering', False))
+            if focused and self.request.commands_only and active.bundle_id != 'com.apple.Notes':
+                # The interaction scan below finds these commands; Notes still needs its selected note.
+                document_url, current_browser_url = self._addresses(active, window)
+            elif focused:
+                self.text.scan_composer = self.request.agent_bundle == active.bundle_id
+                self.text.scan_forms = bool(self.request.field or self.request.numbering)
                 fields = self.text.scan(active.pid, active.bundle_id, application, window)
                 diagnostics.update(self.text.diagnostics)
                 workflow_targets = self.workflows.scan(active.pid, active.bundle_id, application, window,
-                                                      web_controls=getattr(self, 'named_click', False),
-                                                      numbering=getattr(self, 'numbering', False),
-                                                      titles=bool(getattr(self, 'title_request', None) or getattr(self, 'number_request', None)))
+                                                      web_controls=self.request.named_click,
+                                                      numbering=self.request.numbering,
+                                                      titles=bool(self.request.title or self.request.number))
                 diagnostics.update(self.text.diagnostics)
                 diagnostics['workflow_discovery'] = dict(self.workflows.diagnostics)
-                resolved = file_identity(self.text.read(window, "AXDocument") or self.text.read(window, "AXURL"))
-                document_url = resolved[0] if resolved else None
-                # Claude's page URL names the open chat; it proves a conversation switch.
-                if active.bundle_id in BROWSER_BUNDLES or active.bundle_id == self.default_browser() or active.bundle_id in AGENTS.values():
-                    current_browser_url = browser_url(self.text, window)
+                document_url, current_browser_url = self._addresses(active, window)
             elif active.bundle_id in {'com.apple.finder', TEXTEDIT} and error in {0, kAXErrorNoValue}:
                 # Finder and TextEdit can be frontmost with no window; their Find and New menus still exist.
                 self.text.diagnostics = {}
@@ -259,12 +264,21 @@ class MacDesktop:
                 diagnostics.update(self.text.diagnostics)
                 diagnostics['workflow_discovery'] = dict(self.workflows.diagnostics)
         state = DesktopState(active, running, trusted, focused, fields, diagnostics, workflow_targets, document_url, current_browser_url)
-        if trusted and focused and getattr(self, 'interaction_commands', ()):
-            interactions = self.interactions.scan(state, application, window, self.interaction_commands)
+        if trusted and focused and self.request.commands:
+            interactions = self.interactions.scan(state, application, window, self.request.commands)
             diagnostics.update(self.text.diagnostics)
             diagnostics['interaction_discovery'] = dict(self.interactions.diagnostics)
             state = replace(state, interaction_targets=interactions, editor_diagnostics=dict(diagnostics))
         return state
+
+    def _addresses(self, active, window):
+        """The open document and, in a browser or agent app, the page address."""
+
+        resolved = file_identity(self.text.read(window, "AXDocument") or self.text.read(window, "AXURL"))
+        # Claude's page URL names the open chat; it proves a conversation switch.
+        page = (active.bundle_id in BROWSER_BUNDLES or active.bundle_id == self.default_browser()
+                or active.bundle_id in AGENTS.values())
+        return resolved[0] if resolved else None, browser_url(self.text, window) if page else None
 
     def running_apps(self) -> tuple[AppState, ...]:
         """Refresh application identities without reading their accessibility trees."""
@@ -278,8 +292,8 @@ class MacDesktop:
         """Refresh the chosen action's facts while retaining scans needed to prove uniqueness."""
 
         if (action.kind in {"CREATE_NOTE", "SELECT_ITEM", "OPEN_ITEM", "PRESS_CONTROL"}
-                or getattr(self, 'field_request', None) and action.kind in {'TYPE_TEXT', 'FOCUS_FIELD'}
-                or getattr(self, 'agent_bundle', None) and action.kind in {'TYPE_TEXT', 'FOCUS_FIELD', 'KEYBOARD_ACTION'}):
+                or self.request.field and action.kind in {'TYPE_TEXT', 'FOCUS_FIELD'}
+                or self.request.agent_bundle and action.kind in {'TYPE_TEXT', 'FOCUS_FIELD', 'KEYBOARD_ACTION'}):
             return self.snapshot()
         native_app = self.frontmost()
         if native_app is None or self._app(native_app) != before.active:
@@ -322,7 +336,7 @@ class MacDesktop:
                 fields = (current,) if current else ()
             return replace(fresh, text_fields=fields)
         if action.kind in {"KEYBOARD_ACTION", "SCROLL"}:
-            targets = self.interactions.recheck(original, fresh, application, window, self.interaction_commands)
+            targets = self.interactions.recheck(original, fresh, application, window, self.request.commands)
             if original.command in WINDOW_COMMANDS:
                 return replace(fresh, interaction_targets=targets)
             current_url = (browser_url(self.text, window)
@@ -336,7 +350,7 @@ class MacDesktop:
     def semantic_menu(self, goal: str, state: DesktopState) -> SemanticMenu:
         """Ground installed apps and native targets, binding explicit app/workflow scope."""
 
-        self._browser_click = None
+        self.request.browser_click = None
         payloads = extract_payloads(goal)
         targets = {"none": {"description": "No grounded target."}}
         catalog = self.application_catalog(state)
@@ -390,7 +404,7 @@ class MacDesktop:
                 if len(matches) != 1 or len(targets[matches[0]]['process_identifiers']) != 1 or matches[0] in bundles:
                     raise DesktopError('Window layout needs distinct, uniquely named running apps.')
                 bundles.append(matches[0])
-            index = getattr(self, 'layout_index', 0)
+            index = self.request.layout_index
             bundle, command = bundles[index], placements[index][1]
             choices = {'none': targets['none']}
             if state.active.bundle_id == bundle:
@@ -416,7 +430,7 @@ class MacDesktop:
                 field = message_field(state.text_fields, self.text)
                 if not field or state.editor_diagnostics.get('scan_limit_reached'):
                     raise DesktopError('No unique agent message box was found. Open a chat and try again.')
-                expected = getattr(self, 'local_prompt', None) or goal[prompt.start:prompt.end]
+                expected = self.request.local_prompt or goal[prompt.start:prompt.end]
                 if not field.focused or empty_message(field, self.text):
                     choices[field.id] = {**field.provider_target(), 'label': 'Message box'}
                     operations.extend(['FOCUS_FIELD', 'TYPE_TEXT'])
@@ -473,11 +487,11 @@ class MacDesktop:
             # TextEdit's File > New is offered only to commands asking for a new document.
             if item.kind == "item" or item.kind == "control" and (item.role != "AXMenuItem" or new_document):
                 targets[item.id] = item.provider_target()
-        if getattr(self, 'named_click', False):
+        if self.request.named_click:
             match = re.fullmatch(r'\s*(?:click|tap|press|choose)(?:\s+on)?\s+(?:the\s+)?(.+?)\s*[.!?]?\s*', goal, re.I)
             if match and not re.search(r'\b(?:and|then)\b', match.group(1), re.I):
                 if state.active and state.active.bundle_id in CLICK_BROWSERS:
-                    self._browser_click = match
+                    self.request.browser_click = match
                 name = re.sub(r'\s+(?:button|link)$', '', match.group(1), flags=re.I).strip('"“”').casefold()
                 controls = [item for item in state.workflow_targets if item.kind == 'control']
                 name = normalized_label(name)
@@ -502,7 +516,7 @@ class MacDesktop:
                                if item.kind == 'control' and requested_click(goal, item.label)][:16])
                 targets = {key: value for key, value in targets.items() if value.get('scope') != 'control' or key in allowed}
         for item in state.interaction_targets:
-            if item.command in getattr(self, 'interaction_commands', ()):
+            if item.command in self.request.commands:
                 targets[item.id] = item.provider_target()
         intent = self.command_intent(goal, targets, state, len(catalog))
         named = [key for key, facts in targets.items() if facts.get('scope') == 'finder_item' and re.search(
@@ -520,7 +534,7 @@ class MacDesktop:
         """Bind exact named apps and supported workflows; keep arbitrary typing unchanged."""
 
         required = required_workflow_operations(goal)
-        masked = re.sub(r'"(?:\\.|[^"\\])*"|“[^”]*”|(?<!\w)\x27[^\x27]*\x27(?!\w)', lambda match: ' ' * len(match.group()), goal)
+        masked = re.sub(QUOTES, lambda match: ' ' * len(match.group()), goal)
         direct_file = SELECT_FILE.fullmatch(goal)
         if direct_file and state.active and state.active.bundle_id == 'com.apple.finder':
             name = direct_file[1]
@@ -547,7 +561,7 @@ class MacDesktop:
                             'file': files[0]}
                 if re.search(r',|\band\b|\bnot\b', name):
                     return {}
-                raise DesktopError('No unique installed app exactly matches the requested name; no app was guessed.')
+                raise DesktopError('No unique installed app exactly matches the requested name; no app was guessed.', handoff=True)
             return {'mode':'app', 'bundle':names[0], 'operations':['OPEN_APP', 'FOCUS_APP', 'STOP', 'UNSUPPORTED']}
         bundle = None
         if 'CREATE_NOTE' in required:
@@ -607,16 +621,17 @@ class MacDesktop:
                 matches = [key for key, facts in targets.items() if facts.get('scope') == 'application'
                            and name in {key.casefold(), facts['name'].casefold(), *facts['aliases']}]
                 if len(matches) != 1:
-                    raise DesktopError('No unique installed app matches the requested window action; no other window was chosen.')
+                    raise DesktopError('No unique installed app matches the requested window action; no other window was chosen.',
+                                       handoff=True)
                 return {'mode':'workflow', 'bundle':matches[0],
                         'operations':['FOCUS_APP_FOR_WORKFLOW', 'KEYBOARD_ACTION', 'STOP', 'UNSUPPORTED']}
-        if getattr(self, 'interaction_commands', ()) and state.active and 'TYPE_TEXT' not in required:
+        if self.request.commands and state.active and 'TYPE_TEXT' not in required:
             operations = ['KEYBOARD_ACTION', 'SCROLL', 'STOP', 'UNSUPPORTED']
-            if set(self.interaction_commands) & TEXT_COMMANDS:
+            if set(self.request.commands) & TEXT_COMMANDS:
                 operations.append('FOCUS_FIELD')
             return {'mode':'interaction', 'bundle':state.active.bundle_id,
                     'operations':operations}
-        if re.search(r'\b(?:close|quit)\s+.+', masked, re.I) or re.search(r'\bnew\s+terminal\s+window\b', masked, re.I):
+        if re.search(r'\b(?:close|quit)\s+.+', masked, re.I):
             return {'mode':'unsupported', 'bundle':None, 'operations':['STOP', 'UNSUPPORTED']}
         return {}
 
@@ -627,27 +642,27 @@ class MacDesktop:
             raise DesktopError("The foreground app changed while deciding or approving.")
         # The menu rebuilt after this check must look this app up again, so a removed target is never dispatched.
         getattr(self, "_installed", set()).discard(action.parameters.get("bundle_identifier"))
-        number = getattr(self, 'number_request', None)
-        field = getattr(self, 'field_request', None)
+        number = self.request.number
+        field = self.request.field
         if number or field and field['number']:
             pinned = numbered_item(self, fresh, int(number[1] if number else field['number']))
             if pinned.id != action.parameters.get('element_id'):
                 raise DesktopError('The numbered target changed before execution.')
         if field and before.browser_url != fresh.browser_url:
             raise DesktopError('The page changed before field entry.')
-        if getattr(self, 'agent_bundle', None) and action.kind in {'FOCUS_FIELD', 'TYPE_TEXT', 'KEYBOARD_ACTION'}:
+        if self.request.agent_bundle and action.kind in {'FOCUS_FIELD', 'TYPE_TEXT', 'KEYBOARD_ACTION'}:
             field = message_field(fresh.text_fields, self.text)
             identifier = action.parameters['element_id']
             if action.kind == 'KEYBOARD_ACTION':
                 identifier = next((item.field_id for item in fresh.interaction_targets if item.id == identifier), None)
-            if (fresh.active.bundle_id != self.agent_bundle or fresh.editor_diagnostics.get('scan_limit_reached')
+            if (fresh.active.bundle_id != self.request.agent_bundle or fresh.editor_diagnostics.get('scan_limit_reached')
                     or not field or field.id != identifier):
                 raise TextInputError('The agent message box changed or became ambiguous. No input was sent.')
             if action.kind == 'TYPE_TEXT' and not empty_message(field, self.text):
                 raise TextInputError('The agent message box is no longer empty. No input was sent.')
         if action.kind in {'KEYBOARD_ACTION', 'SCROLL'}:
             window_command = action.parameters.get('command') in WINDOW_COMMANDS
-            if not window_command and before.browser_url != fresh.browser_url:
+            if not window_command and action.parameters.get('command') not in TAB_COMMANDS and before.browser_url != fresh.browser_url:
                 raise TextInputError('The browser page changed before the command; no effect was sent.')
             if not window_command and fresh.active.bundle_id == 'com.apple.Notes' and selected_notes(before) != selected_notes(fresh):
                 raise TextInputError('The selected note changed before the command; no effect was sent.')
@@ -672,7 +687,7 @@ class MacDesktop:
             for identifier in identifiers:
                 original = next((item for item in before.workflow_targets if item.id == identifier), None)
                 current = next((item for item in fresh.workflow_targets if item.id == identifier), None)
-                scoped = number or getattr(self, 'title_request', None) or getattr(self, 'result_request', None)
+                scoped = number or self.request.title or self.request.result
                 if (not fresh.ax_trusted or not original or not current or current.ambiguous and not scoped
                         or not self.workflows.same_target(original, current)):
                     raise DesktopError("The app-specific control, file, selection or query changed; no effect was sent.")
@@ -690,15 +705,17 @@ class MacDesktop:
     def execute(self, action: ActionCandidate) -> None:
         """Dispatch a native app, field focus, or insertion effect without replay."""
 
-        if action.kind in WORKFLOW_KINDS | WEB_OPERATIONS | {"TYPE_TEXT", "FOCUS_FIELD", "KEYBOARD_ACTION", "SCROLL"}:
+        if self.request.commands_only and action.kind in {'KEYBOARD_ACTION', 'SCROLL'}:
+            fresh = self.validated_state  # rescanned just now; guard() still rechecks app, window and focus at dispatch
+        elif action.kind in WORKFLOW_KINDS | WEB_OPERATIONS | {"TYPE_TEXT", "FOCUS_FIELD", "KEYBOARD_ACTION", "SCROLL"}:
             try:
                 fresh = self.recheck(action, self.validated_state)
                 self.validate_action(action, self.validated_state, fresh)
                 # The last scan must still resolve the name or ordinal to the same element.
-                request = (getattr(self, 'title_request', None) or getattr(self, 'result_request', None)
-                           or getattr(self, 'field_request', None))
+                request = (self.request.title or self.request.result
+                           or self.request.field)
                 if action.kind == 'PRESS_CONTROL' and action.parameters.get('bundle_identifier') in CLICK_BROWSERS:
-                    request = request or getattr(self, '_browser_click', None)
+                    request = request or self.request.browser_click
                 if request and action.parameters.get('element_id') not in self.semantic_menu(request.string, fresh).targets:
                     raise DesktopError('The requested target changed before execution.')
             except (DesktopError, SemanticError) as error:
@@ -715,7 +732,7 @@ class MacDesktop:
                     current = self.text.recheck(target.editor, application, target.window)
                     if not current or not self.text.same_target(target.editor, current, typing=True):
                         return False
-                    if getattr(self, 'agent_bundle', None) == target.bundle and not message_field((current,), self.text):
+                    if self.request.agent_bundle == target.bundle and not message_field((current,), self.text):
                         return False
                 return (self.text.equal(self.text.read(application, 'AXFocusedWindow'), target.window)
                         and (not target.focus_sensitive or self.text.equal(self.text.read(application, 'AXFocusedUIElement'), target.focused)))
@@ -741,7 +758,7 @@ class MacDesktop:
             return
         if action.kind in {"TYPE_TEXT", "FOCUS_FIELD"}:
             target = next(item for item in fresh.text_fields if item.id == action.parameters["element_id"])
-            check_empty = getattr(self, 'agent_bundle', None) == target.bundle_id
+            check_empty = self.request.agent_bundle == target.bundle_id
 
             def guard() -> bool:
                 """Recheck PID/focus without copying existing document text per event."""

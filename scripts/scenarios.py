@@ -143,14 +143,19 @@ def chromium_cases(name: str) -> list[Case]:
         browser.baseline = [f.web.requested('/duplicate-' + suffix) for suffix in 'ab']
         return browser
 
+    def at(browser, path):
+        # DevTools, not the window title: Chrome can leave the title blank after a quick back.
+        urls = [page['url'] for page in browser.pages()]
+        return browser.base + path in urls, urls
+
     def history(f, forward=False):
         browser = local_page(f, '/history')
         keys('keystroke "j"')
-        if not wait_for(lambda: ('/destination' in browser.title(), None))[0]:
+        if not wait_for(lambda: at(browser, '/destination'))[0]:
             raise RuntimeError("No independent history entry.")
         if forward:
             keys('key code 33 using command down')
-            if not wait_for(lambda: ('/history' in browser.title(), None))[0]:
+            if not wait_for(lambda: at(browser, '/history'))[0]:
                 raise RuntimeError("Setup did not go back.")
         return browser
 
@@ -195,9 +200,9 @@ def chromium_cases(name: str) -> list[Case]:
 
     return [
         Case(f"browser.{name}.back", "go back", "back", history,
-             lambda f, b: ('/history' in b.title(), b.title())),
+             lambda f, b: at(b, '/history')),
         Case(f"browser.{name}.forward", "go forward", "forward", lambda f: history(f, True),
-             lambda f, b: ('/destination' in b.title(), b.title())),
+             lambda f, b: at(b, '/destination')),
         Case(f"browser.{name}.reload", "reload the page", "reload", reload_page,
              lambda f, b: same(f.web.loads('/reload') - b.baseline, 1)),
         Case(f"browser.{name}.reopen_tab", "reopen closed tab", "reopen_tab", reopen, selected('b')),

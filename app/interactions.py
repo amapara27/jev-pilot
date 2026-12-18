@@ -30,6 +30,8 @@ MENU_LABELS = {
     'zoom_in': {'zoom in'}, 'zoom_out': {'zoom out'}, 'reset_zoom': {'actual size'},
 }
 TEXT_COMMANDS = {'replace_text', 'select_last_sentence', 'select_all', 'copy', 'cut', 'paste', 'undo', 'redo', 'enter', 'delete_last_word', 'new_paragraph'}
+# Bound to the tabs themselves (same_tabs), so a page that finishes loading meanwhile doesn't matter.
+TAB_COMMANDS = {'new_tab', 'close_tab', 'reopen_tab', 'next_tab', 'previous_tab', 'select_tab'}
 BROWSER_COMMANDS = set(MENU_LABELS) - TEXT_COMMANDS - {'find'}
 WINDOW_ATTRIBUTES = {'minimize': 'AXMinimized', 'maximize': 'AXFullScreen'}
 WINDOW_COMMANDS = WINDOW_ATTRIBUTES.keys() | LAYOUT_COMMANDS
@@ -560,7 +562,7 @@ class NativeInteractions:
             if error != 0:
                 raise TextInputError('The enabled menu command failed; it was not retried.', effect_sent=True)
             return
-        q, command = self.text.quartz, target.command
+        command = target.command
         if command == 'new_paragraph':
             self.text.insert(target.editor, '\n\n', guard)
             return
@@ -589,14 +591,10 @@ class NativeInteractions:
                 raise TextInputError('The text selection setter failed; it was not retried.', effect_sent=True)
             return
         if target.keys:
-            if not q.CGPreflightPostEventAccess():
-                raise TextInputError('macOS denied event-posting permission.')
-            for index, code in enumerate(target.keys):
-                events = [q.CGEventCreateKeyboardEvent(None, code, down) for down in (True, False)]
-                if any(event is None for event in events) or not guard():
+            for index, send in enumerate([self.text.key(target.pid, code) for code in target.keys]):
+                if not guard():
                     raise TextInputError('The foreground or focus changed before scrolling.', effect_sent=index > 0)
-                for event in events:
-                    q.CGEventPostToPid(target.pid, event)
+                send()
             return
         if command.startswith('scroll_'):
             if command in {'scroll_top', 'scroll_bottom'}:
@@ -614,20 +612,11 @@ class NativeInteractions:
             if error != 0:
                 raise TextInputError('The scroll position setter failed; it was not retried.', effect_sent=True)
             return
-        if not q.CGPreflightPostEventAccess():
-            raise TextInputError('macOS denied event-posting permission.')
         code, flags = {'enter': (36, 0), 'tab': (48, 0), 'shift_tab': (48, kCGEventFlagMaskShift), 'escape': (53, 0)}[command]
-        events = [q.CGEventCreateKeyboardEvent(None, code, down) for down in (True, False)]
-        if any(event is None for event in events):
-            raise TextInputError('macOS could not create paired keyboard events.')
+        send = self.text.key(target.pid, code, flags)
         if not guard():
             raise TextInputError('The foreground or focus changed before the key press.')
-        for event in events:
-            q.CGEventSetFlags(event, flags)
-        try:
-            q.CGEventPostToPid(target.pid, events[0])
-        finally:
-            q.CGEventPostToPid(target.pid, events[1])
+        send()
 
     def verified(self, target, before, state):
         """Require a concrete native effect; delivery alone never proves completion."""

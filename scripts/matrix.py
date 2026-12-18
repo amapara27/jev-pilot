@@ -34,11 +34,12 @@ from app.web_navigation import BROWSER_BUNDLES
 from .fixtures import (ROOT, SAMPLE, Chromium, Fixtures, Unavailable, answer_panel, front_pid,
                        preserve_clipboard, wait_for)
 from .generic_loop import generic_cases
+from .replay import recording
 from .scenarios import SANITY, Case, catalog, composer
 
 
 # Controls the generic agent cases may press in the user's real Claude/Codex; anything else is blocked.
-GENERIC_AGENT_CONTROLS = re.compile(r'\b(?:new\s+chat|settings|stop|copy|chat|work)\b', re.I)
+GENERIC_AGENT_CONTROLS = re.compile(r'^new$|\b(?:new\s+chat|settings|stop|copy|chat|work)\b', re.I)
 
 
 @contextmanager
@@ -382,6 +383,7 @@ def run_case(case: Case, fixtures, desktop, *, client=None):
                 or case.id == 'vocabulary.alias_window' and fixtures.document.stem in label
                 or case.id in ('controls.second_result', 'generic.system.second_one')
                 and action.parameters.get('url') == fixtures.web.base + '/two'
+                or case.id == 'generic.search.first_result' and action.parameters.get('url') == baseline
                 or case.id == 'controls.number_click' and label == 'Matrix Details'))
         row['approvals'].append(dict(kind=action.kind, mandatory=mandatory, granted=granted, matched_label=matched_label))
         return granted
@@ -504,6 +506,8 @@ def main(argv=None):
     parser.add_argument('--loop', choices=('auto', 'fast', 'generic'), default='auto',
                         help='A/B: force every request through one loop (fast: no generic hand-off; generic: skip fast paths).')
     parser.add_argument('--repeat', type=int, default=1, help='Run each selected case this many times in a row.')
+    parser.add_argument('--record', action='store_true',
+                        help='Save each decision for scripts.replay in .build/replay/<report name>.jsonl.')
     args = parser.parse_args(argv)
     try:
         selected = select(catalog() + (generic_cases() if args.generic_loop else []), args.selectors, args.report)
@@ -530,13 +534,20 @@ def main(argv=None):
                 parser.error("Choose a matrix report path. Refusing to replace an unrelated file.")
         except (OSError, ValueError) as error:
             parser.error(str(error))
+    recorded = None
+    if args.record:
+        recorded = ROOT / '.build/replay' / (args.report.stem + '.jsonl')
+        recorded.parent.mkdir(parents=True, exist_ok=True)
+        recorded.write_text('')
+        recorded.chmod(0o600)  # screen labels, kept on this Mac
     started = monotonic()
     runs = []
     report = dict(started=datetime.now().astimezone().isoformat(), planned=[c.id for c in selected],
                   complete=False, runs=runs, summary={})
     try:
         forced = {'auto': nullcontext(), 'fast': patch.object(runtime_module, 'run_generic', lambda report, *a, **k: report),
-                  'generic': patch.object(runtime_module, '_unrecognized', lambda goal, desktop: True)}[args.loop]
+                  'generic': patch.object(runtime_module, 'route', lambda goal, desktop, real=runtime_module.route:
+                                          'generic' if real(goal, desktop) == 'fast' else real(goal, desktop))}[args.loop]
         report['loop'] = args.loop
         with preserve_clipboard(), forced, patch.object(decision_module, 'TypeSafeClient', RecordingClient):
             desktop = RecordingDesktop()
@@ -548,7 +559,7 @@ def main(argv=None):
                 _save_report(args.report, report)
                 for i, case in enumerate([c for c in selected for _ in range(max(1, args.repeat))], 1):
                     print(f"[{i}/{len(selected) * max(1, args.repeat)}] {case.id}  {case.transcript}", flush=True)
-                    with vocabulary_store():
+                    with vocabulary_store(), recording(recorded, case):
                         row = run_case(case, fixtures, desktop)
                     runs.append(row)
                     counts = report['summary'].setdefault(case.group, {'passed': 0, 'ran': 0})

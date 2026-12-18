@@ -486,9 +486,7 @@ def _voice_session(
         finally:
             if draft_pool is not None:
                 draft_pool.shutdown(wait=False, cancel_futures=True)
-            if stopping.is_set():
-                capture_thread.join()
-            elif capture_done.is_set():
+            if stopping.is_set() or capture_done.is_set():
                 capture_thread.join()
         if capture_error:
             error = capture_error[-1]
@@ -500,8 +498,6 @@ def _voice_session(
     result = voice_report()
     if error:
         result["error"] = error
-    if worker_error:
-        result["worker_error"] = worker_error[-1]
     _save_report(args.report, result)
     print(json.dumps({key: result[key] for key in ("mode", "utterances", "pending_not_run", "error", "worker_error") if key in result}, indent=2), file=output)
     if error or worker_error or pending or rejected:

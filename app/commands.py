@@ -21,9 +21,10 @@ NUMBER_WORDS = {word: n for n, word in enumerate('zero one two three four five s
 TENS = dict(twenty=20, thirty=30, forty=40, fifty=50, sixty=60, seventy=70, eighty=80, ninety=90)
 # ASR writes a lone spoken badge number as its most common homophone.
 SOUNDS_LIKE = {'won': 1, 'to': 2, 'too': 2, 'for': 4, 'fore': 4, 'ate': 8}
-RESULT = re.compile(r'(?:open|click)\s+(?:the\s+)?(first|second|third|fourth|fifth|\d{1,2})(?:st|nd|rd|th)?\s+result[.!?]?', re.I)
+ORDINALS = ('first', 'second', 'third', 'fourth', 'fifth', 'sixth', 'seventh', 'eighth', 'ninth', 'tenth')
+ORDINAL = re.compile(rf"\b(?:({'|'.join(ORDINALS)})|(\d{{1,2}})(?:st|nd|rd|th))\b", re.I)
+RESULT = re.compile(rf"(?:open|click)\s+(?:the\s+)?({'|'.join(ORDINALS)}|\d{{1,2}})(?:st|nd|rd|th)?\s+result[.!?]?", re.I)
 SELECT_FILE = re.compile(r'\s*(?:please\s+)?select\s+(.+?)\s+and\s+(?:then\s+)?open\s+it[.!?]*\s*', re.I)
-ORDINALS = ('first', 'second', 'third', 'fourth', 'fifth')
 LEARN = re.compile(r'learn ([\w .+-]{1,60}?) means ([\w .+-]{1,60}?)[.!?]?', re.I)
 LOCAL = {'show numbers', 'hide numbers', 'what can i say here'}
 SELECTIONS = {
@@ -41,6 +42,15 @@ def normalized_label(value):
 
     value = re.sub(r'[-\s]+', ' ', value.casefold().strip())
     return re.sub(r'\b(log|sign) (in|out|up)\b', r'\1\2', value)
+
+
+def ordinal(goal):
+    """The position a request designates ("the second one", "3rd result", "3 result"), if any."""
+
+    match, result = ORDINAL.search(goal), RESULT.fullmatch(goal)
+    if match:
+        return int(match[2]) if match[2] else ORDINALS.index(match[1].casefold()) + 1
+    return int(result[1]) if result else None
 
 
 def spoken_number(words, *, homophones):

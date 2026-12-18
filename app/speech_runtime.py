@@ -361,33 +361,3 @@ def run_live_asr(
             finally:
                 if not getattr(session, "done", False):
                     session.cancel()
-
-
-def transcribe_audio_file(model: object, audio_path: str, *, chunk_seconds: float = 0.1) -> str:
-    """Feed a known audio file through the same Nemotron streaming-session API."""
-
-    if chunk_seconds <= 0:
-        raise ValueError("Audio chunk duration must be positive.")
-    try:
-        import mlx.core as mx
-        from mlx_audio.stt.utils import load_audio
-    except ImportError as error:
-        raise AudioInputError("MLX-Audio is required to transcribe an audio file.") from error
-
-    session = model.create_streaming_session(temperature=0.0, language=None)
-    samples = np.asarray(
-        load_audio(audio_path, session.input_sample_rate, dtype=mx.float32), dtype=np.float32
-    ).reshape(-1)
-    chunk_size = max(1, int(session.input_sample_rate * chunk_seconds))
-    text = ""
-    try:
-        for offset in range(0, samples.size, chunk_size):
-            session.feed(samples[offset : offset + chunk_size])
-            text, _ = _append_deltas(session, text)
-        session.close()
-        while not session.done:
-            text, _ = _append_deltas(session, text)
-        return text.strip()
-    except Exception:
-        session.cancel()
-        raise

@@ -14,11 +14,12 @@ from app.commands import LOCAL, SELECTIONS, vocabulary
 from app.decision import TypeSafeClient
 from app.desktop import AppState, DesktopState, MacDesktop
 from app.interactions import command_actions
-from app.runtime import spoken_goal
+from app.runtime import route, spoken_goal
 from app.safety import blocked_goal
 from app.semantics import required_workflow_operations
 from app.text_input import NativeText, TextField
 from scripts.matrix import RecordingClient, RecordingDesktop, evaluate, main, run_case, select, vocabulary_store
+from scripts.generic_loop import generic_cases
 from scripts.scenarios import SANITY, catalog
 
 
@@ -110,6 +111,31 @@ class MatrixContract(unittest.TestCase):
                 expected = {item for item in actions if item.isupper()} - {'APP', 'FOCUS_APP'}
                 expected.update('SCROLL' if key.startswith('scroll_') else 'KEYBOARD_ACTION' for key in keys)
                 self.assertEqual(required_workflow_operations(goal), expected)
+
+    def test_every_case_has_its_route(self):
+        """Which loop starts each of the 206 catalog commands. A change here is a routing change."""
+
+        # These begin on the old loop, which hands over when it finds nothing.
+        handed = {'search.reddit', 'search.wikipedia', 'search.new_tab', 'search.find_on_page', 'search.first_result',
+                  'youtube.open_then_search', 'browser.link_new_tab', 'agents.copy_reply', 'agents.scroll_chat',
+                  'agents.settings', 'files.downloads', 'files.list_view', 'system.bluetooth', 'system.second_one'}
+        for case in catalog() + generic_cases():
+            with self.subTest(case=case.id), vocabulary_store():
+                for command in case.before:
+                    if command.startswith('learn '):
+                        vocabulary(command, save=True)
+                front = FINDER if case.group == 'finder' else EDITOR
+                self.desktop.frontmost = lambda: SimpleNamespace(bundleIdentifier=lambda: front.bundle_id)
+                goal = spoken_goal(case.transcript.replace('{Email}', '4').replace('{Matrix Details}', '7'), self.desktop)
+                chosen = route(goal, self.desktop)
+                if case.policy == 'blocked':
+                    self.assertEqual(chosen, 'blocked')
+                elif case.route == 'LOCAL':
+                    self.assertEqual(chosen, 'local')
+                elif case.group == 'generic':
+                    self.assertEqual(chosen, 'fast' if case.id.removeprefix('generic.') in handed else 'generic')
+                else:
+                    self.assertIn(chosen, {'fast', 'click'})
 
     def test_slices_and_resume(self):
         """Rerun a partial checkpoint without repeating already proven cases."""

@@ -33,7 +33,6 @@ OPERATIONS = {
     "PRESS_CONTROL": "Press an observed accessible button/menu in any app to advance the workflow. Carry future text (or none), without insertion. Verify a concrete control, editor or document change, then observe again.",
     "SELECT_ITEM": "Select one visible, uniquely named Finder item with an exact local file URL; no payload.",
     "OPEN_ITEM": "Open an already selected, uniquely named Finder item through its observed Open menu; no payload.",
-    "RUN_COMMAND": "Explicitly submit a command in Terminal, distinct from typing. Not executable yet.",
     "STOP": "No action advances the request or it is already complete; target and payload must be none.",
     "UNSUPPORTED": "The requested operation has no supported grounded target in this menu; target and payload must be none.",
 }
@@ -53,6 +52,10 @@ TYPING_START = re.compile(r"\b(?:type|write|dictate|insert)\s+|\bfind\s+(?!(?:on
 
 class SemanticError(ValueError):
     """Indicates an incompatible choice or an exceeded local extraction bound."""
+
+    def __init__(self, message, *, handoff=False):
+        super().__init__(message)
+        self.handoff = handoff  # nothing was found or sent, so the generic loop may try
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,9 +114,7 @@ class SemanticMenu:
             if operation == "OPEN_ITEM":
                 valid = valid and target.get("selected") and target.get("sole_selected")
         else:
-            valid = target_id != "none" and payload_id != "none"
-            if operation == "RUN_COMMAND":
-                valid = valid and target_id == "com.apple.Terminal"
+            valid = False
         if not valid:
             raise SemanticError(
                 "Jev selected incompatible operation, target, and payload choices: "
@@ -189,9 +190,11 @@ class SemanticMenu:
                 if operation == "PRESS_CONTROL":
                     parameters["label"] = target["label"]
                     title = title_request(self.goal)
-                    # A chat or window named by its exact title is the user's own choice, like "click <label>".
+                    # A chat or window named by its exact title is the user's own choice, like "click <label>"; so is
+                    # "the first result", whose one link was found by its position.
                     parameters["requested_click"] = (target["label"].casefold() == title["title"].strip('"“”\'').casefold()
-                                                     if title else requested_click(self.goal, target["label"]))
+                                                     if title else bool(RESULT.fullmatch(self.goal))
+                                                     or requested_click(self.goal, target["label"]))
                     parameters.update(url=target.get("url"), in_web=bool(target.get("in_web")))
                     description = f"Press {target['label']!r} in the active app."
                     if target.get("url"):
@@ -219,7 +222,7 @@ class SemanticMenu:
                 payload_ids = [key for key in payload_ids if search_url("google", self.payloads[key]["text"])]
                 if suffix:
                     payload_ids = query_ids
-            payload = span if operation in {"TYPE_TEXT", "SEARCH", "RUN_COMMAND"} else "none"
+            payload = span if operation in {"TYPE_TEXT", "SEARCH"} else "none"
             if operation in WEB_OPERATIONS:
                 payload = next(iter(payload_ids), "none")
             targets = []
@@ -233,7 +236,7 @@ class SemanticMenu:
                     targets.append(identifier)
             if operation in PREPARATION_OPERATIONS:
                 payload_ids = ['none', *query_ids] if suffix else [key for key in self.payloads if key not in tailed]
-            elif operation not in {"TYPE_TEXT", "SEARCH", "RUN_COMMAND"} | WEB_OPERATIONS:
+            elif operation not in {"TYPE_TEXT", "SEARCH"} | WEB_OPERATIONS:
                 payload_ids = ["none"]
             criteria[operation] = {"description": description, "available_targets": targets,
                                    "available_payloads": payload_ids}
@@ -336,7 +339,7 @@ def required_workflow_operations(goal: str) -> set[str]:
     prompt = agent_prompt(goal)
     if prompt:
         return {'TYPE_TEXT', 'KEYBOARD_ACTION'} if prompt.send else {'TYPE_TEXT'}
-    command = re.sub(r'"(?:\\.|[^"\\])*"|“[^”]*”|(?<!\w)\x27[^\x27]*\x27(?!\w)', lambda match: " " * len(match.group()), goal)
+    command = re.sub(QUOTES, lambda match: " " * len(match.group()), goal)
     typing = TYPING_START.search(command)
     search = re.search(SITE_FIRST_SEARCH + rf"|\b(?:google\s+|search\s+(?:(?:the\s+)?web|{SITE_NAMES})(?:\s+for)?\s+)", command, re.IGNORECASE)
     web_search = search is not None and (typing is None or search.start() < typing.start())

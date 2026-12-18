@@ -1,8 +1,9 @@
 """Generic observe → decide → act → check loop for commands no hand-written path recognizes.
 
 Jev picks a verb, one observed element (or a key, site or app) and an exact transcript span from closed
-sets. Native code acts through the shared safety policy, and any observed change of the target, focus,
-window or page proves that step. A changed screen is weaker evidence than the fast paths' exact checks.
+sets. Native code acts through the shared safety policy. Each step is proven by its own exact check where one is
+known (`proof`: the tab count, the slider's direction, the site that opened); an unfamiliar button only by an
+observed change of the target, focus, window or page, which is weaker evidence.
 """
 
 from __future__ import annotations
@@ -13,17 +14,17 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 import re
 from time import monotonic, sleep
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 from AppKit import NSApplicationActivationPolicyRegular
 from typesafe_sdk import Choice
 
 from .agent_control import AGENTS
 from .app_catalog import APP_ALIASES
-from .commands import spoken_number
+from .commands import ORDINALS, ordinal, spoken_number
 from .decision import MAX_CHOICE_OPTIONS, JevCallError, _validate_answer
 from .models import ActionCandidate, JevDecision
-from .interactions import QUOTES
+from .interactions import BROWSER_COMMANDS, MENU_LABELS, QUOTES
 from .safety import disposition, requires_confirmation
 from .semantics import extract_payloads
 from .text_input import TERMINALS, TextInputError, expected_insertion, native_true
@@ -36,9 +37,6 @@ SETTLE_SECONDS = 1.5
 CONFIDENT = 0.82
 # A search needs a search word, a question, or a named site; "play the first video" is not a search.
 SEARCHING = re.compile(r"\b(?:search|look\s*up|google|lookup|directions?|route|weather|what|what's|who|whos|who's|where|when|why|how)\b", re.I)
-ORDINALS = {'first': 1, 'second': 2, 'third': 3, 'fourth': 4, 'fifth': 5, 'sixth': 6, 'seventh': 7,
-            'eighth': 8, 'ninth': 9, 'tenth': 10}
-ORDINAL = re.compile(r"\b(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|(\d{1,2})(?:st|nd|rd|th))\b", re.I)
 SETTLE_PAGE_SECONDS = 6.0
 MAX_SLIDER_STEPS = 20
 MAX_SCROLLABLES = 8
@@ -152,13 +150,6 @@ def named(goal, label):
     asked = words(_unquoted(goal))
     asked |= {other for word in asked for other in SYNONYMS.get(word, ())}
     return bool(asked & words(label))
-
-
-def ordinal(goal):
-    """The position a request designates ("the second one", "3rd result"), if any."""
-
-    match = ORDINAL.search(goal)
-    return (int(match[2]) if match[2] else ORDINALS[match[1].casefold()]) if match else None
 
 
 AMOUNT = re.compile(r"\b(?:by\s+)?(\d+(?:\.\d+)?|(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:[\s-][a-z]+)?|[a-z]+)"
@@ -604,6 +595,16 @@ def policy(action, confidence, *, auto_approve_basic=False):
     return 'confirm' if result == 'allow' and action.parameters['requires_confirmation'] else result
 
 
+def judge(goal, element, action, confidence, *, auto_approve_basic=False):
+    """The safety verdict for one step. An unsure step asks even when named: "play" names an ad's "Play now" too."""
+
+    verdict = policy(action, confidence, auto_approve_basic=auto_approve_basic)
+    # "the first result" names exactly one link by its place, so how sure Jev is of the choice adds nothing.
+    pointed = (action.parameters['verb'] == 'PRESS' and element is not None
+               and element.state.get('position') is not None and element.state['position'] == ordinal(goal))
+    return 'confirm' if verdict == 'allow' and confidence < CONFIDENT and not pointed else verdict
+
+
 def execute(desktop, action):
     """Send one native effect; a failure after dispatch is reported as sent and never retried."""
 
@@ -620,13 +621,7 @@ def execute(desktop, action):
     if front is None or int(front.processIdentifier()) != desktop.generic_view['pid']:
         raise TextInputError('The front app changed before the action; no effect was sent.')
     if verb == 'KEY':
-        q = text.quartz
-        events = [q.CGEventCreateKeyboardEvent(None, KEYS[parameters['command']], down) for down in (True, False)]
-        if not q.CGPreflightPostEventAccess() or any(event is None for event in events):
-            raise TextInputError('macOS denied or could not create the key events.')
-        for event in events:
-            q.CGEventSetFlags(event, 0)
-            q.CGEventPostToPid(desktop.generic_view['pid'], event)
+        text.key(desktop.generic_view['pid'], KEYS[parameters['command']])()
         return
     element = next(e for e in desktop.generic_view['elements'] if e.id == parameters['element_id'])
     if not _unchanged(text, element):
@@ -763,15 +758,15 @@ def _wheel(desktop, element, direction):
         sleep(0.02)
 
 
-def _text_sizes(text, page, count=3):
+def _text_sizes(desktop, page, count=3):
     """Sizes of the page's first few texts."""
 
+    text = desktop.text
     sizes, pending = [], deque([(page, 0)])
     while pending and len(sizes) < count:
         node, depth = pending.popleft()
         if text.read(node, 'AXRole') == 'AXStaticText':
-            size = text.read(node, 'AXSize')
-            sizes.append(str(size))
+            sizes.append(desktop.interactions.geometry(node, 'AXSize', getattr(text.ax, 'kAXValueCGSizeType', 2)))
         elif depth < 12:
             pending.extend((child, depth + 1) for child in (text.read(node, 'AXChildren') or ())[:40])
     return tuple(sizes)
@@ -824,7 +819,7 @@ def digest(desktop, view, element=None):
     if element is not None and 'SCROLL_UP' in element.verbs:
         facts['scroll'] = _scroll_mark(desktop, view, element)
     if view['pages']:
-        facts['layout'] = _text_sizes(text, view['pages'][0])  # zoom changes text sizes, not the window
+        facts['layout'] = _text_sizes(desktop, view['pages'][0])  # zoom changes text sizes, not the window
     if element is not None:
         node = element.element
         facts['target'] = tuple(str(text.read(node, name))[:200] for name in
@@ -833,15 +828,124 @@ def digest(desktop, view, element=None):
     return facts
 
 
-def changed(desktop, view, element, before, cancel_event=None):
-    deadline = monotonic() + SETTLE_SECONDS
+def _tabs(text, window):
+    """Which browser tabs are selected, in order, without entering the page."""
+
+    tabs, pending, seen = [], deque([window]), 0
+    while pending and seen < 200:
+        node = pending.popleft()
+        seen += 1
+        role = text.read(node, 'AXRole')
+        if role == 'AXWebArea':
+            continue
+        children = list(text.read(node, 'AXChildren') or ())[:64]
+        if role in {'AXRadioButton', 'AXTab'} and text.read(node, 'AXSubrole') == 'AXTabButton':
+            tabs.append(native_true(text.read(node, 'AXSelected')) or native_true(text.read(node, 'AXValue')))
+        else:
+            pending.extend(children)
+    return tabs
+
+
+def _command(element):
+    """The known browser command a menu item stands for ("View › Zoom In" is zoom_in), or None."""
+
+    if element is None or element.role != 'AXMenuItem':
+        return None
+    name = element.label.rsplit(' › ', 1)[-1].casefold()
+    return next((command for command in BROWSER_COMMANDS if name in MENU_LABELS[command]), None)
+
+
+def proof(desktop, view, verb, element, action):
+    """A check for exactly what this step should do, or None where any observed change has to do.
+
+    Reads its baseline now, before the step. The check answers True or False, or None once its element is gone.
+    """
+
+    text, node = desktop.text, element.element if element is not None else None
+
+    def window():
+        return text.read(text.application(view['pid']), 'AXFocusedWindow')
+
+    def address():
+        return browser_url(text, window())
+
+    if verb == 'OPEN_APP':
+        def opened():
+            front = desktop.frontmost()
+            return front is not None and str(front.bundleIdentifier() or '') == action.parameters['bundle_identifier']
+        return opened
+    if verb == 'OPEN_SEARCH':
+        # Sites rewrite their own result addresses, so the site decides, never the full address.
+        def site(url):
+            return (urlsplit(url or '').hostname or '').split('.')[-2:]
+        bundle, start = action.parameters['bundle_identifier'], address() if view['browser'] else None
+
+        def landed():
+            front = desktop.frontmost()
+            if front is None or str(front.bundleIdentifier() or '') != bundle:
+                return False
+            current = text.read(text.application(int(front.processIdentifier())), 'AXFocusedWindow')
+            url = browser_url(text, current) if current is not None else None
+            return bool(url) and url != start and site(url) == site(action.parameters['url'])
+        return landed
+    if verb == 'SELECT':
+        def selected():
+            value = text.read(node, 'AXSelected')
+            return None if value is None else native_true(value)
+        return selected
+    if verb == 'CLEAR':
+        def emptied():
+            value = text.read(node, 'AXValue')
+            return not value if isinstance(value, str) else None
+        return emptied
+    if verb in {'INCREMENT', 'DECREMENT'} or verb == 'PRESS' and element.role == 'AXCheckBox':
+        start = text.read(node, 'AXValue')
+        if isinstance(start, (int, float)):
+            def moved():
+                value = text.read(node, 'AXValue')
+                if not isinstance(value, (int, float)):
+                    return None
+                return value > start if verb == 'INCREMENT' else value < start if verb == 'DECREMENT' else value != start
+            return moved
+    command = _command(element) if verb == 'PRESS' and view['browser'] else None
+    if command in {'new_tab', 'reopen_tab', 'close_tab', 'next_tab', 'previous_tab'}:
+        tabs = _tabs(text, window())
+        if not tabs:
+            return None  # a lone tab shows no tab bar to count
+
+        def switched():
+            now = _tabs(text, window())
+            if command in {'next_tab', 'previous_tab'}:
+                if len(now) != len(tabs) or tabs.count(True) != 1 or now.count(True) != 1:
+                    return False
+                return now.index(True) == (tabs.index(True) + (1 if command == 'next_tab' else -1)) % len(tabs)
+            return len(now) > len(tabs) if command != 'close_tab' else len(now) < len(tabs)
+        return switched
+    if command in {'back', 'forward'}:
+        start = address()
+        return lambda: bool(address()) and address() != start
+    if command in {'zoom_in', 'zoom_out'} and view['pages']:
+        def height():
+            sizes = _text_sizes(desktop, view['pages'][0])
+            return sum(size[1] for size in sizes if size)
+        start = height()
+        if start:
+            return lambda: height() > start if command == 'zoom_in' else 0 < height() < start
+    return None
+
+
+def changed(desktop, view, element, before, cancel_event=None, check=None, seconds=None):
+    """Wait for the step's effect: the exact one when `check` knows it, otherwise any observed change."""
+
+    deadline = monotonic() + (seconds or SETTLE_SECONDS)
     # A link proves itself by going somewhere; focus moving onto it is not its effect.
     relevant = {'url', 'title', 'windows', 'pid'} if element is not None and element.role == 'AXLink' else None
     while True:
         after = digest(desktop, view, element)
         what = sorted(key for key in after if after.get(key) != before.get(key) and (relevant is None or key in relevant))
-        if what:
-            return True, what
+        exact = check() if check is not None else None
+        if exact or exact is None and what:
+            return True, what or ['target']
         if monotonic() >= deadline or cancel_event is not None and cancel_event.is_set():
             return False, []
         sleep(0.1)
@@ -868,11 +972,12 @@ def _loaded(desktop, view):
         sleep(0.2)
 
 
-def _settled(desktop, view, useful=lambda view: frozenset()):
+def _settled(desktop, view, useful=lambda view: frozenset(), results=False):
     """After a page, window or app change, rescan until what the next step could use holds across two scans.
 
     Busy pages (YouTube, Google) keep adding nodes, so the total count rarely holds; the elements the request
-    designates do. With none designated yet, the total count decides, as before.
+    designates do. With none designated yet, the total count decides, unless the request needs `results` to point at:
+    a page's placeholders hold still long before its results arrive.
     """
 
     deadline = monotonic() + SETTLE_PAGE_SECONDS
@@ -881,6 +986,8 @@ def _settled(desktop, view, useful=lambda view: frozenset()):
         sleep(0.3)
         view = observe(desktop)
         latest, fresh = len(view['elements']), useful(view)
+        if results and not any('position' in e.state for e in view['elements']):
+            continue
         if fresh and fresh == keys or latest and latest == count:
             return view
         count, keys = latest, fresh
@@ -940,7 +1047,9 @@ def run(report, goal, desktop, *, ask, approve, cancel_event=None, auto_approve_
         verified_steps = [s['decision']['semantic']['operation'] for s in report['steps'] if s['verified']]
         elements = None
         if position is not None and not history and not any(e.state.get('position') == position for e in view['elements']):
-            view = _settled(desktop, view, useful)  # a request that points at a result waits for the results to load
+            # A request that points at a result waits for the results to load.
+            view = _settled(desktop, view, useful, results=bool(view['pages']))
+            desktop.generic_view = view  # element ids belong to one scan; execute() must look them up in this one
         # After a page change, what the step opened is in the page; a renamed tab button is not new.
         navigated = bool(history) and view['browser'] and 'url' in history[-1]['changed']
         pointing = position is not None and any(e.state.get('position') == position for e in view['elements'])
@@ -996,9 +1105,8 @@ def run(report, goal, desktop, *, ask, approve, cancel_event=None, auto_approve_
         action = build_action(goal, verb, target, payloads[payload].get('text'), view, desktop, apps, follow_up=bool(history))
         decision = replace(decision, selected_candidate=action)
         step['decision'] = report['decision'] = decision.to_dict()
-        verdict = policy(action, decision.confidence, auto_approve_basic=auto_approve_basic)
-        if verdict == 'allow' and decision.confidence < CONFIDENT:
-            verdict = 'confirm'  # an unsure step asks even when named: "play" names an ad's "Play now" too
+        element = next((e for e in view['elements'] if e.id == target), None)
+        verdict = judge(goal, element, action, decision.confidence, auto_approve_basic=auto_approve_basic)
         report['safety'] = verdict
         if verdict == 'deny':
             report.update(outcome='blocked', reason='This action is outside the local safety boundary.')
@@ -1009,10 +1117,10 @@ def run(report, goal, desktop, *, ask, approve, cancel_event=None, auto_approve_
             report.update(outcome='incomplete' if history else 'rejected',
                           reason='Not approved; no further effect was sent.' if history else 'Not approved; no effect was sent.')
             return report
-        element = next((e for e in view['elements'] if e.id == target), None)
         before = digest(desktop, view, element)
         before_keys = {e.key for e in view['elements']}
         before_focus = {e.key for e in view['elements'] if e.state.get('focused')}
+        check = None if verb == 'TYPE' else proof(desktop, view, verb, element, action)
         report['effect_sent'] = step['effect_sent'] = True
         report['verified'] = False
         if timing:
@@ -1020,9 +1128,12 @@ def run(report, goal, desktop, *, ask, approve, cancel_event=None, auto_approve_
         desktop.execute(action)
         if timing:
             timing('execution')
-        # Typing already checked the field's exact value; other steps look for any observed change.
-        verified, what = (True, ['typed']) if verb == 'TYPE' else changed(desktop, view, element, before, cancel_event)
-        step.update(verified=verified, verification={'reason': 'generic_effect' if verified else 'no_change', 'changed': what})
+        # Typing already checked the field's exact value; a step with no exact check needs some observed change.
+        verified, what = (True, ['typed']) if verb == 'TYPE' else changed(
+            desktop, view, element, before, cancel_event, check, SETTLE_PAGE_SECONDS if verb == 'OPEN_SEARCH' else None)
+        exact = verb == 'TYPE' or check is not None
+        step.update(verified=verified, verification={
+            'reason': ('exact_effect' if exact else 'generic_effect') if verified else 'no_change', 'changed': what})
         report['verified'] = verified
         if timing:
             timing('verify')
@@ -1039,6 +1150,11 @@ def run(report, goal, desktop, *, ask, approve, cancel_event=None, auto_approve_
         history.append({'verb': verb, 'target': (element.label if element else target), 'did': _summary(verb, target, action),
                         'changed': what})
         done.add(element.key if element else verb if verb in {'OPEN_SEARCH', 'OPEN_APP'} else target)
+        if verb == 'OPEN_SEARCH' and SEARCHING.match(goal.strip()) and re.findall(r'\w+', payloads[payload]['text']) == re.findall(r'\w+', goal):
+            # The question was the whole query ("what's the weather in Toronto"); "play lofi beats" still has a verb to do.
+            report.update(outcome='completed', verified=True, completion_scope='generic_effects',
+                          reason='The whole request was searched and its results opened; exact completion is not proven.')
+            return report
         # Typed text often still needs committing (Enter in a rename box), so typing always gets the "done?" check.
         if verb != 'TYPE' and decision.probabilities.get('finishes', {}).get('done_after', 0) >= CONFIDENT:
             # Jev said this step would finish the request, and it took effect: skip the re-scan and the "done?" request.

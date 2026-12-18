@@ -45,6 +45,44 @@ def landed(f, host, path, param=None, *phrases, prefix=False):
     return host_ok and path_ok and words, {'host': hostname, 'path': url.path, 'query_matched': words}
 
 
+def first_result(f, url):
+    """Load live results and note the highest heading link to another site, read without Jev Pilot's code."""
+
+    import ApplicationServices as AX
+    visit(f, url)
+    own = urlparse(url).hostname.split('.')[-2:]
+
+    def top():
+        links = []
+        for node in ax_nodes('com.apple.Safari', 8000):
+            if ax(node, 'AXRole') != 'AXLink' or not any(ax(n, 'AXRole') == 'AXHeading' for n in ax_nodes_under(node, 12)):
+                continue
+            target, position = str(ax(node, 'AXURL') or ''), ax(node, 'AXPosition')
+            host = urlparse(target).hostname or ''
+            valid, point = AX.AXValueGetValue(position, AX.kAXValueCGPointType, None) if position is not None else (False, None)
+            if valid and host and host.split('.')[-2:] != own:
+                links.append((point.y, point.x, target))
+        return min(links)[2] if links else None
+
+    seen = []
+
+    def steady():
+        seen.append(top())
+        sleep(0.5)
+        return len(seen) > 2 and seen[-1] is not None and seen[-1] == seen[-2] == seen[-3], None
+
+    if not wait_for(steady, 20)[0]:
+        raise RuntimeError('The live results did not settle; no command was sent.')
+    return seen[-1]
+
+
+def same_page(actual, expected):
+    """Host and path only: sites add their own query and fragment."""
+
+    parts = [urlparse(url) for url in (actual, expected)]
+    return same(*((url.hostname, url.path.rstrip('/')) for url in parts))
+
+
 def player():
     """YouTube's own player labels its buttons and seek slider, so state is read without Jev Pilot's code."""
 
@@ -77,6 +115,9 @@ def video(f, *, playing=True):
     if 'unmute' in player():
         press_player('Unmute (m)')
     if not playing:
+        # A pause pressed at 0:00, before playback really begins, does not stick.
+        if not wait_for(lambda: (player().get('time', 0) > 0, None), 10)[0]:
+            raise RuntimeError('The fixture video did not start playing; no command was sent.')
         press_player('Pause (k)')  # its paused label is checked through player()
         if not wait_for(lambda: ('play' in player(), None))[0]:
             raise RuntimeError('The fixture video did not pause; no command was sent.')
@@ -393,8 +434,8 @@ def _cases(query) -> list[Case]:
         Case('generic.search.directions', 'directions to the airport', 'GENERIC', lambda f: f.safari(),
              lambda f, _: landed(f, 'www.google.com', '/maps/dir', None, 'airport', prefix=True)),
         Case('generic.search.first_result', 'open the first result', 'GENERIC',
-             lambda f: visit(f, 'https://www.google.com/search?q=alan+turing+wikipedia'),
-             lambda f, _: landed(f, '.wikipedia.org', '/wiki/', None, 'turing', prefix=True)),
+             lambda f: first_result(f, 'https://www.google.com/search?q=alan+turing+wikipedia'),
+             lambda f, first: same_page(f.safari_tab()['url'], first)),
         # youtube: search by address, player state from YouTube's own controls
         Case('generic.youtube.bare', 'youtube lofi beats', 'GENERIC', lambda f: f.safari(),
              lambda f, _: landed(f, 'www.youtube.com', '/results', 'search_query', 'lofi beats')),
@@ -470,7 +511,8 @@ def _cases(query) -> list[Case]:
         Case('generic.files.rename', 'rename this file to report final', 'GENERIC',
              lambda f: (folder := finder_folder(f, 'draft notes.txt'),
                         osa(f'tell application "Finder" to select (POSIX file {json.dumps(str(folder / "draft notes.txt"))} as alias)'))[0],
-             lambda f, folder: same(sorted(p.name for p in folder.iterdir()), ['report final.txt']), cleanup=close_folder),
+             lambda f, folder: same(sorted(p.name for p in folder.iterdir() if not p.name.startswith('.')),
+                                          ['report final.txt']), cleanup=close_folder),
         Case('generic.files.sort_by_date', 'sort by date modified', 'GENERIC',
              lambda f: (finder_folder(f, 'a.txt', 'b.txt'),
                         osa('tell application "Finder" to set sort column of list view options of front Finder window '

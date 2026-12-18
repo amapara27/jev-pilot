@@ -4,7 +4,7 @@ from time import monotonic
 import re
 
 from .agent_control import AGENTS
-from .commands import FIELD, NUMBER, RESULT, ORDINALS, normalized_label, title_request
+from .commands import FIELD, NUMBER, RESULT, normalized_label, ordinal, title_request
 from .semantics import SemanticError, SemanticMenu
 from .text_input import TERMINALS, TextField
 from .web_navigation import CLICK_BROWSERS
@@ -102,7 +102,7 @@ def scoped_menu(desktop, goal, state, targets, payloads):
         apps = [key for key, facts in targets.items() if facts.get('scope') == 'application'
                 and name in {facts['name'].casefold(), *facts['aliases']}]
         if (len(apps) != 1 or not targets[apps[0]]['running'] or len(targets[apps[0]]['process_identifiers']) != 1):
-            raise SemanticError('Name one running app with an accessible window.')
+            raise SemanticError('Name one running app with an accessible window.', handoff=True)
         if not window and apps[0] not in AGENTS.values():
             raise SemanticError('Conversation titles are supported in Claude and Codex.')
         name = title['title'].strip('"“”\x27').casefold()
@@ -121,14 +121,13 @@ def scoped_menu(desktop, goal, state, targets, payloads):
     else:
         if bundle not in CLICK_BROWSERS or incomplete or not state.browser_url:
             raise SemanticError('Open a readable results page in Safari, Chrome or Helium.')
-        value = result[1].casefold()
-        rank = int(value) if value.isdigit() else ORDINALS.index(value) + 1
+        rank = ordinal(goal)
         links = [item for item in controls if item.result and item.url]
         matches = links[rank - 1:rank] if rank else []
     if len(matches) > 1:
         raise SemanticError(display_numbers(desktop, state, matches, overlay=not window))
     if not matches:
-        raise SemanticError('No matching accessible target was found.')
+        raise SemanticError('No matching accessible target was found.', handoff=True)
     item = matches[0]
     if field:
         if bundle in TERMINALS:

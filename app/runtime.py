@@ -14,7 +14,7 @@ from .decision import JevCallError, request_choices, select_action
 from .commands import FIELD, TITLE, NUMBER, RESULT, SELECT_FILE, LOCAL, LEARN, SELECTIONS, spoken_number, text_edit, title_request, vocabulary
 from .agent_control import agent_prompt
 from .config import ConfigurationError, load_api_key
-from .models import ActionCandidate, JevDecision
+from .models import ActionCandidate, JevDecision, Request
 from .desktop import DesktopError, DesktopState
 from .safety import blocked_goal, disposition
 from .verification import verify_action, editor_readiness, note_body, same_created_note
@@ -22,7 +22,7 @@ from .semantics import SemanticError, SemanticMenu, PREPARATION_OPERATIONS, TYPI
 from .text_input import TextInputError
 from .targeting import local_help, selected_text, clear_numbers, display_numbers
 from .web_navigation import SITE_NAMES, WEB_OPERATIONS, search_url
-from .interactions import QUOTES, command_actions, action_operation
+from .interactions import BROWSER_COMMANDS, QUOTES, WINDOW_COMMANDS, command_actions, action_operation
 from .generic import eligible, run as run_generic
 
 
@@ -48,25 +48,29 @@ def _goal_commands(goal, required, desktop):
     """Keep explicit keyboard commands and any insertion in spoken order."""
 
     prompt = agent_prompt(goal)
-    desktop.agent_bundle = prompt.bundle if prompt else None
-    desktop.layout_index = 0
+    desktop.request.agent_bundle = prompt.bundle if prompt else None
+    desktop.request.layout_index = 0
     if hasattr(desktop, 'interactions'):
         desktop.interactions.edit = text_edit(goal)
-    desktop.title_request = title_request(goal)
-    desktop.result_request = RESULT.fullmatch(goal)
-    desktop.number_request = NUMBER.fullmatch(goal)
-    desktop.field_request = FIELD.fullmatch(goal)
-    desktop.named_click |= goal.casefold().rstrip('.!?') in LOCAL or bool(desktop.number_request)
-    desktop.numbering = goal.casefold().rstrip('.!?') == 'show numbers' or bool(desktop.number_request)
-    if desktop.number_request and getattr(desktop, 'numbers', None):
+    desktop.request.title = title_request(goal)
+    desktop.request.result = RESULT.fullmatch(goal)
+    desktop.request.number = NUMBER.fullmatch(goal)
+    desktop.request.field = FIELD.fullmatch(goal)
+    desktop.request.named_click |= goal.casefold().rstrip('.!?') in LOCAL or bool(desktop.request.number)
+    desktop.request.numbering = goal.casefold().rstrip('.!?') == 'show numbers' or bool(desktop.request.number)
+    if desktop.request.number and getattr(desktop, 'numbers', None):
         # Re-observe a duplicate chat title in the same sidebar scope as its original badges.
         if all(getattr(item, 'conversation', False) for item, _ in desktop.numbers[3]):
-            desktop.numbering = False
+            desktop.request.numbering = False
+    # Tab, page, zoom, scroll and window commands never read a field, so their scans skip text and page controls.
+    desktop.request.commands_only = False
     if prompt:
         return (['enter'], ['TYPE_TEXT', 'enter'], None) if prompt.send else ([], [], None)
-    if desktop.title_request or SELECT_FILE.fullmatch(goal):
+    if desktop.request.title or SELECT_FILE.fullmatch(goal):
         return [], [], None
     commands = command_actions(goal)
+    desktop.request.commands_only = bool(commands) and required <= {'KEYBOARD_ACTION', 'SCROLL'} and all(
+        item in BROWSER_COMMANDS | WINDOW_COMMANDS | {'select_tab'} or item.startswith('scroll_') for item in commands)
     ordered = command_actions(goal, with_positions=True)
     masked = re.sub(QUOTES, lambda match: ' ' * len(match.group()), goal)
     typing = TYPING_START.search(masked)
@@ -96,18 +100,24 @@ def _decision_inputs(before, menu, required, remaining, ordered, inserted_field=
     return menu, state
 
 
-def _select(goal, state, menu, model, client):
-    """Resolve a decision with the same configuration in both call paths."""
+def _with_key(call, client):
+    """Run one Jev request with the caller's client, or the saved key; a failure drops the key so a fixed one is reread."""
 
     global _session_key
     if client is not None:
-        return select_action(goal, state, menu, model=model, client=client)
+        return call(api_key=None, client=client)
     key = _session_key = _session_key or load_api_key()
     try:
-        return select_action(goal, state, menu, api_key=key, model=model)
+        return call(api_key=key, client=None)
     except (JevCallError, ConfigurationError):
-        _session_key = None  # a rejected or malformed key may have been fixed; rereading is cheap after a failure
+        _session_key = None
         raise
+
+
+def _select(goal, state, menu, model, client):
+    """Resolve a decision with the same configuration in both call paths."""
+
+    return _with_key(lambda **access: select_action(goal, state, menu, model=model, **access), client)
 
 
 def spoken_goal(goal, desktop):
@@ -160,16 +170,17 @@ def prepare_draft(goal, desktop, submit, *, model, client):
     """Observe on the caller's AppKit thread and submit only the provider work."""
 
     key = goal.strip().casefold().rstrip('.!?')
-    if eligible(goal) and _unrecognized(goal, desktop):
+    if route(goal, desktop) == 'generic':
         return None  # the generic loop takes it; a fast-path draft would be a wasted request
     if (not goal.strip() or blocked_goal(goal) or key in LOCAL or key in SELECTIONS or LEARN.fullmatch(goal)
             or vocabulary(goal) != goal or 'what can i say here'.startswith(key)
             or getattr(desktop, 'numbers', None) or re.match(r'(?i)(?:click|choose|press|tap|learn)\b', goal)):
         return None
     created_at = monotonic()
+    desktop.request = Request()
     required = required_workflow_operations(goal)
-    desktop.named_click = 'PRESS_CONTROL' in required
-    desktop.interaction_commands, ordered, _ = _goal_commands(goal, required, desktop)
+    desktop.request.named_click = 'PRESS_CONTROL' in required
+    desktop.request.commands, ordered, _ = _goal_commands(goal, required, desktop)
     before = desktop.snapshot()
     if required - WEB_OPERATIONS and not before.ax_trusted or before.editor_diagnostics.get('front_app_check') == 'disagreed':
         return None
@@ -187,78 +198,83 @@ def goal_report(goal):
     }
 
 
-def _ask(model, client):
-    """The generic loop's Jev request, with the same key handling as _select."""
+def route(goal, desktop):
+    """The one decision about who handles a request, before any scan of the screen.
 
-    def ask(state, questions):
-        global _session_key
-        if client is not None:
-            return request_choices(state, questions, api_key=None, model=model, client=client)
-        key = _session_key = _session_key or load_api_key()
-        try:
-            return request_choices(state, questions, api_key=key, model=model, client=None)
-        except (JevCallError, ConfigurationError):
-            _session_key = None
-            raise
-    return ask
+    blocked: refused. local: answered on this Mac. click: a control named by the user, old loop only (just the
+    labels they named leave the Mac). fast: the old loop, which may hand over. generic: the generic loop.
+    """
 
-
-def _unrecognized(goal, desktop):
-    """No fast path owns this request, or a Finder search was assumed outside Finder."""
-
-    goal = vocabulary(goal)
+    raw, goal = goal, vocabulary(goal)
     key = goal.strip().casefold().rstrip('.!?')
-    if (blocked_goal(goal) or key in LOCAL or key in SELECTIONS or LEARN.fullmatch(goal) or NUMBER.fullmatch(goal)
-            or command_actions(goal) or re.match(r'\s*(?:please\s+)?(?:open|launch|focus|switch\s+to|go\s+to)\b', goal, re.I)):
-        return False
+    if blocked_goal(goal):
+        return 'blocked'
+    if key in LOCAL or LEARN.fullmatch(goal):
+        return 'local'
+    if not eligible(raw):
+        return 'click'
+    if not goal.strip():
+        return 'fast'  # it reports the empty request
+    if (key in SELECTIONS or NUMBER.fullmatch(goal) or command_actions(goal)
+            or re.match(r'\s*(?:please\s+)?(?:open|launch|focus|switch\s+to|go\s+to)\b', goal, re.I)):
+        return 'fast'
     required = required_workflow_operations(goal)
     if required == {'SEARCH'} and not re.search(r'\bfinder\b', goal, re.I):
-        front = desktop.frontmost()
-        return front is None or front.bundleIdentifier() != 'com.apple.finder'
-    return not required
+        front = desktop.frontmost()  # an unnamed search means Finder only while Finder is in front
+        return 'fast' if front is not None and front.bundleIdentifier() == 'com.apple.finder' else 'generic'
+    return 'fast' if required else 'generic'
 
 
-# Fast-path discovery found nothing by that name before any Jev request; these may hand over.
-NOT_FOUND = ('No unique installed app', 'No matching accessible target', 'Name one running app')
+def _timer(report, prefix=''):
+    """Add each stage's cost to the report, summed across steps. Both loops use it."""
+
+    stage = perf_counter()
+
+    def timing(name):
+        nonlocal stage
+        now = perf_counter()
+        report['timings_ms'][prefix + name] = report['timings_ms'].get(prefix + name, 0) + round((now - stage) * 1_000)
+        stage = now
+
+    return timing
+
+
+def _pump(future, cancelled, idle, idle_end):
+    """Keep the caller's panel alive until Jev answers or the user stops. Both loops wait here."""
+
+    try:
+        while not future.done() and not cancelled():
+            if idle is not None:
+                idle()
+            wait((future,), timeout=0.05)
+    finally:
+        if idle_end is not None:
+            idle_end()
 
 
 def run_goal(goal: str, desktop: object, **options) -> dict[str, object]:
-    """Fast paths first; a request none of them owns goes to the generic loop."""
+    """Send a request to the loop route() picked; the old loop may hand over what it found nothing for."""
 
-    simple = not (options.get('dry_run') or options.get('allowed_operations') is not None
-                  or options.get('stream_app') or options.get('intended_bundle')) and eligible(goal)
-    first = simple and _unrecognized(goal, desktop)
-    report = goal_report(goal) if first else _run_fast_path(goal, desktop, **options)
-    # A fast path that found nothing (more) to do hands over, after its own effects only if every one was verified.
-    fallback = (report['outcome'] in {'unsupported', 'stopped'} or report['outcome'] == 'failed'
-                and str(report.get('reason', '')).startswith(NOT_FOUND)) and all(
+    # A restricted run (dry run, streaming clause, queued app) never reaches the generic loop.
+    restricted = bool(options.get('dry_run') or options.get('allowed_operations') is not None
+                      or options.get('stream_app') or options.get('intended_bundle'))
+    chosen = route(goal, desktop)
+    if restricted and chosen == 'generic':
+        chosen = 'fast'
+    report = goal_report(goal) if chosen == 'generic' else _run_fast_path(goal, desktop, **options)
+    # A hand-over also needs every effect already sent to be verified.
+    handed = report.pop('handoff', False) and chosen == 'fast' and not restricted and all(
         step['verified'] for step in report['steps'] if step['effect_sent'])
-    if not simple or not (first or fallback):
+    report['route'] = 'fast, generic' if handed else chosen
+    if chosen != 'generic' and not handed:
         return report
-    started = stage = perf_counter()
-
-    def timing(name):
-        # Per-stage generic costs (observe, settle, jev, approval, execution, verify), summed across steps.
-        nonlocal stage
-        now = perf_counter()
-        key = 'generic_' + name
-        report['timings_ms'][key] = report['timings_ms'].get(key, 0) + round((now - stage) * 1_000)
-        stage = now
-
-    jev = _ask(options.get('model', 'jev-latest'), options.get('client'))
+    started, timing = perf_counter(), _timer(report, 'generic_')
+    model, client = options.get('model', 'jev-latest'), options.get('client')
     cancel = options.get('cancel_event')
 
     def ask(state, questions):
-        # On the Jev worker, pumping the caller's panel, so voice Stop and the status panel stay live.
-        future = _JEV_WORKER.submit(jev, state, questions)
-        try:
-            while not future.done() and not (cancel is not None and cancel.is_set()):
-                if options.get('idle') is not None:
-                    options['idle']()
-                wait((future,), timeout=0.05)
-        finally:
-            if options.get('idle_end') is not None:
-                options['idle_end']()
+        future = _JEV_WORKER.submit(_with_key, lambda **access: request_choices(state, questions, model=model, **access), client)
+        _pump(future, lambda: cancel is not None and cancel.is_set(), options.get('idle'), options.get('idle_end'))
         if not future.done():
             raise KeyboardInterrupt
         return future.result()
@@ -284,6 +300,69 @@ def run_goal(goal: str, desktop: object, **options) -> dict[str, object]:
     return report
 
 
+def _local_command(goal, key, desktop, report, *, dry_run, whole):
+    """Show or hide numbers, learn a pronunciation, or list what can be said; nothing leaves the Mac."""
+
+    if not whole:
+        raise DesktopError('Local commands require a complete utterance.')
+    if dry_run:
+        report.update(outcome='dry_run')
+        return
+    if LEARN.fullmatch(goal):
+        try:
+            vocabulary(goal, save=True)
+        except ValueError as error:
+            raise DesktopError(str(error)) from error
+        message = 'Saved pronunciation on this Mac.'
+    elif key == 'hide numbers':
+        message = 'Numbers hidden.'
+    else:
+        desktop.request.named_click = True
+        desktop.request.commands, _, _ = _goal_commands(goal, set(), desktop)
+        state = desktop.snapshot()
+        if key == 'show numbers':
+            if not state.ax_trusted or state.editor_diagnostics.get('front_app_check') == 'disagreed':
+                raise DesktopError('Focus an accessible window first.')
+            items = [item for item in state.workflow_targets if item.kind == 'control']
+            message = display_numbers(desktop, state, items + list(state.text_fields), overlay=True)
+        else:
+            message = local_help(desktop, state)
+    report.update(outcome='completed', completion_scope='local', verified=True, reason=message)
+
+
+def _legal_step(goal, action, decision, report, *, required, verified, pressed, ordered, next_command, commands,
+                typing, prepared_field, trusted):
+    """Refuse a chosen step that skips, repeats or swaps part of the request. Reads no screen and sends nothing."""
+
+    if ordered and action.kind in {'TYPE_TEXT', 'KEYBOARD_ACTION', 'SCROLL'}:
+        selected = 'TYPE_TEXT' if action.kind == 'TYPE_TEXT' else action.parameters['command']
+        if selected != next_command:
+            raise DesktopError('The selected input action skipped the next explicit command; no effect was sent.')
+    if action.kind == 'TYPE_TEXT' and 'TYPE_TEXT' in verified:
+        raise DesktopError('The insertion already verified; it was not repeated.')
+    if ordered and action.kind == 'PRESS_CONTROL' and 'PRESS_CONTROL' not in required:
+        raise DesktopError('Explicit keyboard commands must use their grounded command target; no generic press was sent.')
+    if action.kind == 'TYPE_TEXT' and commands and typing:
+        payload = decision.semantic['payload']
+        tails = [position for position, _ in command_actions(goal, with_positions=True) if position > typing.start()]
+        if tails and payload['end'] > min(tails):
+            raise SemanticError('The chosen typing span includes an explicit command tail; quote it to type those words literally.')
+    if action.parameters.get("continue_typing") and not trusted:
+        raise TextInputError("Typing preparation requires macOS Accessibility permission.")
+    if (action.kind == "TYPE_TEXT" and bool((required & {"CREATE_NOTE", "PRESS_CONTROL"}) - verified)
+            or action.kind in {"SELECT_ITEM", "OPEN_ITEM"} and "SEARCH" in required and "SEARCH" not in verified):
+        report["outcome"] = "incomplete"
+        report["reason"] = "Jev skipped a required creation/search prerequisite; no effect was sent."
+        return False
+    if action.kind in {"CREATE_NOTE", "SEARCH", "SELECT_ITEM", "OPEN_ITEM"} and action.kind in verified:
+        raise DesktopError("This workflow effect already verified; it was not repeated.")
+    if action.kind == "PRESS_CONTROL" and action.parameters["element_id"] in pressed:
+        raise DesktopError("This control effect already verified; it was not repeated.")
+    if prepared_field is not None and action.kind in {"TYPE_TEXT", "FOCUS_FIELD"} and action.parameters["element_id"] != prepared_field.id:
+        raise DesktopError("Jev selected a different editor from the verified preparation; no effect was sent.")
+    return True
+
+
 def _run_fast_path(
     goal: str,
     desktop: object,
@@ -305,7 +384,7 @@ def _run_fast_path(
     """Let Jev select each prerequisite; never repeat a sent or uncertain insertion."""
 
     report = goal_report(goal)
-    started = stage = perf_counter()
+    started, timing = perf_counter(), _timer(report)
     pending_payload_id = None
     created_note = None
     prepared_field = None
@@ -314,14 +393,6 @@ def _run_fast_path(
     recoveries = 0
     verified_operations = set()
     command_index = 0
-
-    def timing(name: str) -> None:
-        """Accumulate phase costs across the bounded preparation sequence."""
-
-        nonlocal stage
-        now = perf_counter()
-        report["timings_ms"][name] = report["timings_ms"].get(name, 0) + round((now - stage) * 1_000)
-        stage = now
 
     def cancellation_requested() -> bool:
         """Stop before another provider request or native effect after voice Stop."""
@@ -332,21 +403,9 @@ def _run_fast_path(
             return True
         return False
 
-    def pump_until(future: Future) -> None:
-        """Keep the caller's panel alive until Jev answers or the user stops."""
-
-        try:
-            while not future.done() and not cancellation_requested():
-                if idle is not None:
-                    idle()
-                wait((future,), timeout=0.05)
-        finally:
-            if idle_end is not None:
-                idle_end()
-
     sharing = None
     consume_numbers = False
-    desktop.local_prompt = None
+    desktop.request = Request()
     try:
         if not goal.strip():
             raise DesktopError("Enter a nonempty text goal.")
@@ -363,31 +422,7 @@ def _run_fast_path(
         if not consume_numbers and getattr(desktop, 'numbers', None):
             clear_numbers(desktop)
         if key in LOCAL or LEARN.fullmatch(goal):
-            if allowed_operations is not None:
-                raise DesktopError('Local commands require a complete utterance.')
-            if dry_run:
-                report.update(outcome='dry_run')
-                return report
-            if LEARN.fullmatch(goal):
-                try:
-                    vocabulary(goal, save=True)
-                except ValueError as error:
-                    raise DesktopError(str(error)) from error
-                message = 'Saved pronunciation on this Mac.'
-            elif key == 'hide numbers':
-                message = 'Numbers hidden.'
-            else:
-                desktop.named_click = True
-                desktop.interaction_commands, _, _ = _goal_commands(goal, set(), desktop)
-                state = desktop.snapshot()
-                if key == 'show numbers':
-                    if not state.ax_trusted or state.editor_diagnostics.get('front_app_check') == 'disagreed':
-                        raise DesktopError('Focus an accessible window first.')
-                    items = [item for item in state.workflow_targets if item.kind == 'control']
-                    message = display_numbers(desktop, state, items + list(state.text_fields), overlay=True)
-                else:
-                    message = local_help(desktop, state)
-            report.update(outcome='completed', completion_scope='local', verified=True, reason=message)
+            _local_command(goal, key, desktop, report, dry_run=dry_run, whole=allowed_operations is None)
             return report
         if key in SELECTIONS:
             destination, goal = SELECTIONS[key]
@@ -416,13 +451,13 @@ def _run_fast_path(
                 raise DesktopError('The selection changed during approval.')
             sharing = destination
             if destination in {'Claude', 'Codex'}:
-                desktop.local_prompt = 'Explain this selection:\n' + value
+                desktop.request.local_prompt = 'Explain this selection:\n' + value
         required = required_workflow_operations(goal)
-        desktop.named_click = 'PRESS_CONTROL' in required
+        desktop.request.named_click = 'PRESS_CONTROL' in required
         workflow = bool(required - {"TYPE_TEXT"})
         limit = 8 if workflow else MAX_STEPS
         commands, ordered, typing = _goal_commands(goal, required, desktop)
-        desktop.interaction_commands = commands
+        desktop.request.commands = commands
 
         index = -1
         while index + 1 < limit:
@@ -439,7 +474,7 @@ def _run_fast_path(
                     status = 'none'
                 if status == 'hit' or client is not None:
                     # A client supplied by the caller may not support overlapping requests.
-                    pump_until(draft.future)
+                    _pump(draft.future, cancellation_requested, idle, idle_end)
                 if cancellation_requested():
                     return report
                 if status == 'hit':
@@ -527,7 +562,7 @@ def _run_fast_path(
                                             "outcome": item.get("outcome")}
                                            for item in report["steps"][-8:]]
                 pending = _JEV_WORKER.submit(_select, goal, state, menu, model, client)
-                pump_until(pending)
+                _pump(pending, cancellation_requested, idle, idle_end)
                 if not pending.done():
                     return report  # the late answer is discarded; the worker finishes it unseen
                 decision = pending.result()
@@ -535,9 +570,9 @@ def _run_fast_path(
             # Substitute only at the native boundary. Keep private text out of Jev and saved decisions.
             if action and sharing:
                 if action.kind == 'TYPE_TEXT':
-                    if action.parameters['bundle_identifier'] != (desktop.agent_bundle or 'com.apple.Notes'):
+                    if action.parameters['bundle_identifier'] != (desktop.request.agent_bundle or 'com.apple.Notes'):
                         raise DesktopError('The approved selection destination changed.')
-                    action = replace(action, parameters={**action.parameters, 'text': desktop.local_prompt or value})
+                    action = replace(action, parameters={**action.parameters, 'text': desktop.request.local_prompt or value})
                 elif action.kind == 'SEARCH_WEB':
                     if sharing != 'Google' or decision.semantic['target'].get('site') != 'google':
                         raise DesktopError('The approved search destination changed.')
@@ -561,58 +596,32 @@ def _run_fast_path(
             if pending_payload_id is not None and payload_id not in {"none", pending_payload_id}:
                 raise SemanticError("Jev changed the prepared typing payload; no further effect was sent.")
             if decision.semantic["operation"] == "STOP":
-                if menu.intent.get('mode') == 'app' and before.active and before.active.bundle_id == menu.intent['bundle']:
+                wanted = menu.intent['bundle'] if menu.intent.get('mode') == 'app' else stream_app
+                if wanted and before.active and before.active.bundle_id == wanted:
                     current = desktop.snapshot()
                     if current.active != before.active:
                         raise DesktopError('The requested already-active app changed during the decision.')
                     step.update(verified=True, outcome='already_active')
                     report.update(outcome='completed', verified=True, completion_scope='already_active')
                     return report
-                if stream_app and before.active and before.active.bundle_id == stream_app:
-                    current = desktop.snapshot()
-                    if current.active != before.active:
-                        raise DesktopError("The already-active app changed during Jev; the streaming clause was not verified.")
-                    step.update(verified=True, outcome="already_active")
-                    report.update(outcome="completed", verified=True, completion_scope="already_active")
-                    return report
                 if required == {"PRESS_CONTROL"} and pressed_controls:
                     report.update(outcome="completed", verified=True, completion_scope="verified_actions",
                                   reason="Jev stopped after observable control effects; arbitrary goal completion is not proven.")
                     return report
                 report["outcome"] = "incomplete" if index else "stopped"
+                report["handoff"] = not index
                 report["reason"] = "Jev selected STOP before the requested effects were verified; no further effect was sent."
                 return report
             if action is None:
                 report["outcome"] = "unsupported"
+                report["handoff"] = True
                 report["reason"] = (f"Nothing in {before.active.name if before.active else 'the app in front'} (the app in front) "
                                     "matches this command; no effect was sent.")
                 return report
-            if ordered and action.kind in {'TYPE_TEXT', 'KEYBOARD_ACTION', 'SCROLL'}:
-                selected = 'TYPE_TEXT' if action.kind == 'TYPE_TEXT' else action.parameters['command']
-                if selected != next_command:
-                    raise DesktopError('The selected input action skipped the next explicit command; no effect was sent.')
-            if action.kind == 'TYPE_TEXT' and 'TYPE_TEXT' in verified_operations:
-                raise DesktopError('The insertion already verified; it was not repeated.')
-            if ordered and action.kind == 'PRESS_CONTROL' and 'PRESS_CONTROL' not in required:
-                raise DesktopError('Explicit keyboard commands must use their grounded command target; no generic press was sent.')
-            if action.kind == 'TYPE_TEXT' and commands and typing:
-                payload = decision.semantic['payload']
-                tails = [position for position, _ in command_actions(goal, with_positions=True) if position > typing.start()]
-                if tails and payload['end'] > min(tails):
-                    raise SemanticError('The chosen typing span includes an explicit command tail; quote it to type those words literally.')
-            if action.parameters.get("continue_typing") and not before.ax_trusted:
-                raise TextInputError("Typing preparation requires macOS Accessibility permission.")
-            if (action.kind == "TYPE_TEXT" and bool((required & {"CREATE_NOTE", "PRESS_CONTROL"}) - verified_operations)
-                    or action.kind in {"SELECT_ITEM", "OPEN_ITEM"} and "SEARCH" in required and "SEARCH" not in verified_operations):
-                report["outcome"] = "incomplete"
-                report["reason"] = "Jev skipped a required creation/search prerequisite; no effect was sent."
+            if not _legal_step(goal, action, decision, report, required=required, verified=verified_operations,
+                               pressed=pressed_controls, ordered=ordered, next_command=next_command, commands=commands,
+                               typing=typing, prepared_field=prepared_field, trusted=before.ax_trusted):
                 return report
-            if action.kind in {"CREATE_NOTE", "SEARCH", "SELECT_ITEM", "OPEN_ITEM"} and action.kind in verified_operations:
-                raise DesktopError("This workflow effect already verified; it was not repeated.")
-            if action.kind == "PRESS_CONTROL" and action.parameters["element_id"] in pressed_controls:
-                raise DesktopError("This control effect already verified; it was not repeated.")
-            if prepared_field is not None and action.kind in {"TYPE_TEXT", "FOCUS_FIELD"} and action.parameters["element_id"] != prepared_field.id:
-                raise DesktopError("Jev selected a different editor from the verified preparation; no effect was sent.")
             if decision.semantic["operation"] in PREPARATION_OPERATIONS and payload_id != "none":
                 pending_payload_id = payload_id
             if created_note is not None and action.kind == "TYPE_TEXT":
@@ -714,14 +723,12 @@ def _run_fast_path(
                 return report
             if action.kind == "CREATE_NOTE":
                 created_note = observations[-1]
-            if (desktop.agent_bundle or desktop.field_request) and action.kind == 'FOCUS_FIELD':
+            if (desktop.request.agent_bundle or desktop.request.field) and action.kind == 'FOCUS_FIELD':
                 prepared_field = next(item for item in observations[-1].text_fields if item.id == action.parameters['element_id'])
             if action.kind == "PRESS_CONTROL":
                 pressed_controls.add(action.parameters["element_id"])
-                if menu.intent.get('mode') == 'target':
-                    report.update(outcome='completed', completion_scope='single_control')
-                    return report
-                if required == {'PRESS_CONTROL'} and re.fullmatch(r'\s*(?:click|tap|press|choose)(?:\s+on)?\s+(?!.*\b(?:and|then)\b).+', goal, re.I):
+                if menu.intent.get('mode') == 'target' or required == {'PRESS_CONTROL'} and re.fullmatch(
+                        r'\s*(?:click|tap|press|choose)(?:\s+on)?\s+(?!.*\b(?:and|then)\b).+', goal, re.I):
                     report.update(outcome='completed', completion_scope='single_control')
                     return report
                 if diagnostics["reason"] == "new_window_observed" and required == {"PRESS_CONTROL"} and not re.search(
@@ -736,7 +743,7 @@ def _run_fast_path(
             if ordered and action.kind in {'TYPE_TEXT', 'KEYBOARD_ACTION', 'SCROLL'}:
                 command_index += 1
                 if menu.intent.get('mode') == 'layout':
-                    desktop.layout_index = command_index
+                    desktop.request.layout_index = command_index
             if workflow:
                 if required <= verified_operations and command_index == len(ordered) and required != {"PRESS_CONTROL"}:
                     report["outcome"] = "completed"
@@ -763,6 +770,7 @@ def _run_fast_path(
             report["steps"][-1]["effect_sent"] = error.effect_sent
             report["effect_sent"] = any(item["effect_sent"] for item in report["steps"])
         report["reason"] = str(error)
+        report["handoff"] = getattr(error, 'handoff', False)
     except KeyboardInterrupt:
         if cancel_event is not None:
             cancel_event.set()  # Ctrl-C also ends a voice session instead of only this goal
@@ -771,7 +779,7 @@ def _run_fast_path(
     except Exception as error:
         report["reason"] = f"Native or provider integration failed ({type(error).__name__})."
     finally:
-        desktop.local_prompt = None
+        desktop.request.local_prompt = None
         if consume_numbers:
             clear_numbers(desktop)
         report["timings_ms"]["total"] = round((perf_counter() - started) * 1_000)
