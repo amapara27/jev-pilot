@@ -607,6 +607,10 @@ def judge(goal, element, action, confidence, *, auto_approve_basic=False):
     return 'confirm' if verdict == 'allow' and confidence < CONFIDENT and not pointed else verdict
 
 
+class Relabeled(TextInputError):
+    """The chosen element is no longer what was chosen; nothing was sent."""
+
+
 def execute(desktop, action):
     """Send one native effect; a failure after dispatch is reported as sent and never retried."""
 
@@ -631,7 +635,7 @@ def execute(desktop, action):
         # A relabeled or re-pointed node is not what was approved, so it fails this and must be found by identity.
         fresh = [e for e in observe(desktop)['elements'] if e.key == element.key]
         if len(fresh) != 1:
-            raise TextInputError('The chosen element changed before the action; no effect was sent.')
+            raise Relabeled('The chosen element changed before the action; no effect was sent.')
         element = fresh[0]
         desktop.generic_view['elements'] = [fresh[0] if e.id == parameters['element_id'] else e
                                             for e in desktop.generic_view['elements']]
@@ -1052,7 +1056,7 @@ def run(report, goal, desktop, *, ask, approve, cancel_event=None, auto_approve_
     if copying and not report['steps']:
         return carry(report, desktop, copying, cancel_event=cancel_event, timing=timing)
     report.update(generic=True, outcome='failed', reason='')
-    history, done = [], set()
+    history, done, looked_again = [], set(), False
     for step in report['steps']:
         if step.get('verified'):
             # The fast path's verified steps count as done, so the loop continues instead of repeating them.
@@ -1205,6 +1209,7 @@ def run(report, goal, desktop, *, ask, approve, cancel_event=None, auto_approve_
                           reason='Not approved; no further effect was sent.' if history else 'Not approved; no effect was sent.')
             return report
         before = digest(desktop, view, element)
+        previous = before_keys, before_focus, report['effect_sent'], report['verified']
         before_keys = {e.key for e in view['elements']}
         before_focus = {e.key for e in view['elements'] if e.state.get('focused')}
         check = None if verb == 'TYPE' else proof(desktop, view, verb, element, action)
@@ -1212,7 +1217,16 @@ def run(report, goal, desktop, *, ask, approve, cancel_event=None, auto_approve_
         report['verified'] = False
         if timing:
             timing('approval')
-        desktop.execute(action)
+        try:
+            desktop.execute(action)
+        except Relabeled:
+            if looked_again or pressing:
+                raise
+            # A page still drawing its controls renames them. Nothing was sent, so choose and check once more from the start.
+            looked_again, step['effect_sent'] = True, False
+            step['verification'] = {'reason': 'element_changed', 'changed': []}
+            before_keys, before_focus, report['effect_sent'], report['verified'] = previous
+            continue
         if timing:
             timing('execution')
         # Typing already checked the field's exact value; a step with no exact check needs some observed change.

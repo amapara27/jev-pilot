@@ -123,6 +123,32 @@ class Safety(unittest.TestCase):
         self.assertIn('front app changed', report['reason'])
 
 
+    def test_a_renamed_control_is_chosen_and_approved_again_once(self):
+        for changes, outcome in ((1, 'completed'), (2, None)):
+            labels, asked, tries = iter(['Send all', 'Send one', 'Send two']), [], []
+            desktop = SimpleNamespace()
+
+            def execute(action):
+                tries.append(action)
+                if len(tries) <= changes:
+                    raise generic.Relabeled('changed')
+
+            desktop.execute = execute
+            answer = ('PRESS', 'e0', 'none', {'none': {}}, Decision(probabilities={'finishes': {'done_after': 1.0}}))
+            with patch.object(generic, 'observe', lambda d: view('com.apple.TextEdit', element('e0', next(labels)))), \
+                    patch.object(generic, 'decide', lambda *a, **k: answer), patch.object(generic, 'digest', lambda *a: {}), \
+                    patch.object(generic, 'changed', lambda *a: (True, ['target'])), \
+                    patch.object(generic, 'proof', lambda *a: None), patch.object(generic, '_apps', lambda *a: {}):
+                run = lambda: generic.run(goal_report('tidy up'), 'tidy up', desktop, ask=None,
+                                          approve=lambda action: asked.append(action.description) or True)
+                if outcome:
+                    report = run()
+                    self.assertEqual((report['outcome'], [s['effect_sent'] for s in report['steps']]), (outcome, [False, True]))
+                else:
+                    self.assertRaises(generic.Relabeled, run)
+            self.assertEqual(len(tries), 2)
+            self.assertEqual(len(set(asked)), 2)  # the new name was asked about, not assumed
+
     def test_the_pressed_element_comes_from_the_scan_jev_saw(self):
         # The page shows placeholders, then its results; e0 is a different control in each scan.
         result = element('e0', 'Big Buck Bunny', 'AXLink')
