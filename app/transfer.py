@@ -317,10 +317,12 @@ class Carrier:
     def arrive(self, bundle, name):
         """Bring the named app forward; any other app in front stops the request."""
 
+        self.desktop.announce(f'Open {name}')
         self.stop()
         self.desktop.open_with(bundle)
         deadline = monotonic() + WAIT_SECONDS
         while self.front()[1] != bundle and monotonic() < deadline:
+            self.stop()
             sleep(0.05)
         if self.front()[1] != bundle:
             raise Refused(f'{name} did not come to the front; nothing was pasted.')
@@ -434,6 +436,7 @@ class Carrier:
                     if monotonic() > deadline:
                         raise Refused('The caret could not be placed after the text already there; nothing was pasted.')
                     sleep(0.02)
+        self.desktop.announce(f'Paste into {element.label if self.request.box else name}', node)
         self.stop()
         step = self.step('PASTE', element.label if self.request.box else name)
         try:

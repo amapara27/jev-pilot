@@ -546,7 +546,7 @@ def build_action(goal, verb, target, text, view, desktop, apps, follow_up=False)
         parameters.update(element_id=element.id, label=element.label, url=element.url, in_web=element.web,
                           requested_click=designated(goal, element), role=element.role)
         description = {'TYPE': f'Type {text!r} into {element.label!r}.', 'CLEAR': f'Clear {element.label!r}.',
-                       'SELECT': f'Select {element.label!r}.'}.get(verb, f'{verb.title()} {element.label!r}.')
+                       'SELECT': f'Select {element.label!r}.'}.get(verb, f"{verb.replace('_', ' ').capitalize()} {element.label!r}.")
         if verb in {'INCREMENT', 'DECREMENT'}:
             parameters['amount'] = amount(goal)
             description += f" by {parameters['amount']:g}" if parameters['amount'] else ''
@@ -753,7 +753,7 @@ def _scroll_bar(text, element, direction):
 
 
 def _wheel(desktop, element, direction, events=SCROLL_EVENTS):
-    """Wheel events at the area's centre; the pointer does not move, and only the front window is under that point."""
+    """Wheel events at the area's centre, where only the front window is; they carry the pointer along, so put it back."""
 
     kinds = desktop.text.ax
     origin = desktop.interactions.geometry(element.element, 'AXPosition', getattr(kinds, 'kAXValueCGPointType', 1))
@@ -764,11 +764,13 @@ def _wheel(desktop, element, direction, events=SCROLL_EVENTS):
     if not q.CGPreflightPostEventAccess():
         raise TextInputError('macOS denied scroll events; no effect was sent.')
     center = (origin[0] + size[0] / 2, origin[1] + size[1] / 2)
+    home = q.CGEventGetLocation(q.CGEventCreate(None))
     for _ in range(events):
         event = q.CGEventCreateScrollWheelEvent(None, q.kCGScrollEventUnitPixel, 1, direction * SCROLL_PIXELS)
         q.CGEventSetLocation(event, center)
         q.CGEventPost(q.kCGHIDEventTap, event)
         sleep(0.02)
+    q.CGWarpMouseCursorPosition(home)
 
 
 def _text_sizes(desktop, page, count=3):
@@ -977,11 +979,18 @@ def eligible(goal):
     return not CLICKING.search(_unquoted(goal)) or ordinal(goal) is not None
 
 
+def _stopping(desktop):
+    """Whether the running command was told to stop; waits end early and the next step is never sent."""
+
+    event = getattr(desktop, 'cancel_event', None)
+    return event is not None and event.is_set()
+
+
 def _loaded(desktop, view):
     """Wait (bounded) until every page in the window reports it finished loading; pages without the flag pass."""
 
     deadline = monotonic() + SETTLE_PAGE_SECONDS
-    while monotonic() < deadline and any(desktop.text.read(page, 'AXLoaded') is False for page in view.get('pages', ())):
+    while monotonic() < deadline and not _stopping(desktop) and any(desktop.text.read(page, 'AXLoaded') is False for page in view.get('pages', ())):
         sleep(0.2)
 
 
@@ -995,7 +1004,7 @@ def _settled(desktop, view, useful=lambda view: frozenset(), results=False):
 
     deadline = monotonic() + SETTLE_PAGE_SECONDS
     count, keys = len(view['elements']), useful(view)
-    while monotonic() < deadline:
+    while monotonic() < deadline and not _stopping(desktop):
         sleep(0.3)
         view = observe(desktop)
         latest, fresh = len(view['elements']), useful(view)
@@ -1010,12 +1019,13 @@ def _settled(desktop, view, useful=lambda view: frozenset(), results=False):
 def _find(report, goal, desktop, request, cancel_event):
     """The Find step: local, so Jev is not asked and no page text leaves the Mac. Returns (match, unclear)."""
 
+    desktop.announce(f'Look for “{request.phrase}”')
     view = observe(desktop)
     if view['window'] is None:
         raise TextInputError('No window is in front to look in.')
     _loaded(desktop, view)
     view, deadline = observe(desktop), monotonic() + SETTLE_PAGE_SECONDS
-    while view['browser'] and not view['pages'] and monotonic() < deadline:
+    while view['browser'] and not view['pages'] and monotonic() < deadline and not _stopping(desktop):
         sleep(0.2)  # a browser that just opened has not published its page yet
         view = observe(desktop)
     desktop.generic_view = view

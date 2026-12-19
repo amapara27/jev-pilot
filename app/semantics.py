@@ -130,7 +130,9 @@ class SemanticMenu:
         }
         action = None
         if operation in {'KEYBOARD_ACTION', 'SCROLL'}:
-            description = f"{target['label']} in the focused app."
+            # A scroll target is named after the area ("Scrollable area"); say the movement instead.
+            what = target['command'].replace('_', ' ').capitalize() if target['command'].startswith('scroll_') else target['label']
+            description = f"{what} in the focused app."
             if self.intent.get('mode') == 'agent':
                 description = f"Send this prompt to {self.intent['name']}? {self.payloads['span_0']['text']!r}"
             action = ActionCandidate(f'{operation}:{target_id}', operation,

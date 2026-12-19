@@ -139,6 +139,8 @@ When a prompt appears, click **Approve** or **Deny**, or answer `y/N` in Termina
 
 Stop by saying **“stop listening,” “stop pilot,”** or **“quit pilot.”** You can also press **Control-C** in Terminal. Stopping cancels pending work before its next action; it cannot undo an action already sent. Run the start command again for a new session.
 
+To stop only the command in progress, say **“stop”**, click **Stop** on the panel, or just use the mouse or keyboard yourself. Jev Pilot sends nothing further, tells you what it had already done, and keeps listening.
+
 ## Example commands
 
 | What you want | Say |
@@ -176,6 +178,7 @@ Stop by saying **“stop listening,” “stop pilot,”** or **“quit pilot.�
 | Search in Finder | “search Finder for invoices” |
 | Enter full screen | “maximize this window” · “maximize Safari” |
 | Minimize a window | “minimize this window” · “minimize Safari” |
+| Stop one command | “stop” · “cancel” |
 | Stop the session | “stop listening” |
 
 Text commands need an editable field; select-all also needs existing text. Typing inserts at the caret or replaces selected text. “Maximize” means enter full screen. Use short, explicit requests and name the app for document workflows. If a command is misheard, wait for its result and speak a fresh instruction; completed actions are not automatically undone.

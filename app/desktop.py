@@ -702,9 +702,38 @@ class MacDesktop:
                 raise TextInputError("The editor, window, text, or caret changed; no text was sent.")
             self.validated_state = fresh
 
+    cancel_event = None  # the running command's stop signal, set by run_goal
+    show_step = None     # the panel's preview, set by a voice session
+
+    def check_stop(self):
+        """The last check before anything is sent, shared by every kind of step."""
+
+        if self.cancel_event is not None and self.cancel_event.is_set():
+            raise TextInputError('Stopped before the next step; it was not sent.', effect_sent=False)
+
+    def step_node(self, action):
+        """The native element a step acts on, from whichever loop chose it; None for apps, searches and keys."""
+
+        wanted = action.parameters.get('element_id')
+        state, view = getattr(self, 'validated_state', None), getattr(self, 'generic_view', None)
+        items = view['elements'] if action.kind == 'GENERIC' and view else [
+            *state.workflow_targets, *state.text_fields, *state.interaction_targets] if state else []
+        return next((item.element for item in items if wanted is not None and item.id == wanted), None)
+
+    def announce(self, text, node=None):
+        """Show what happens next and outline where. Display only: it never delays or decides a step."""
+
+        if self.show_step is None:
+            return
+        position, size = [self.interactions.geometry(node, name, getattr(self.text.ax, kind, number)) if node is not None else None
+                          for name, kind, number in (('AXPosition', 'kAXValueCGPointType', 1), ('AXSize', 'kAXValueCGSizeType', 2))]
+        self.show_step(text, (*position, *size) if position and size and min(size) > 0 else None)
+
     def execute(self, action: ActionCandidate) -> None:
         """Dispatch a native app, field focus, or insertion effect without replay."""
 
+        self.announce(action.description, self.step_node(action))
+        self.check_stop()
         if self.request.commands_only and action.kind in {'KEYBOARD_ACTION', 'SCROLL'}:
             fresh = self.validated_state  # rescanned just now; guard() still rechecks app, window and focus at dispatch
         elif action.kind in WORKFLOW_KINDS | WEB_OPERATIONS | {"TYPE_TEXT", "FOCUS_FIELD", "KEYBOARD_ACTION", "SCROLL"}:

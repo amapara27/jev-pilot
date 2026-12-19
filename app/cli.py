@@ -25,6 +25,7 @@ from .config import ConfigurationError, api_key_locations, user_data_directory
 from .desktop import MacDesktop
 from .runtime import goal_report, prepare_draft, run_goal, spoken_goal
 from .safety import requires_confirmation
+from .stop import PHRASES, CommandStop, Takeover, stopped
 from .voice_status import VoiceStatus
 
 
@@ -174,9 +175,11 @@ def _voice_session(
     stopping = Event()
     capture_done = Event()
     approval_wait = Event()
+    running = None  # the stop signal of the command in progress
     held_at = 0
     if target_desktop is not None and getattr(status, 'panel', None) is not None:
         target_desktop.show_badges = getattr(status, 'show_badges', None)
+        target_desktop.show_step = getattr(status, 'show_step', None)
 
     def on_hold(timestamp):
         nonlocal held_at
@@ -297,6 +300,9 @@ def _voice_session(
             return
         if args.transcribe_only:
             return
+        if running is not None and text.strip().casefold().rstrip('.!?') in PHRASES:
+            running.stop('you said stop')
+            return
         if approval_wait.is_set():
             if args.push_to_talk and status.spoken_answer(text, held_at):
                 return
@@ -347,10 +353,12 @@ def _voice_session(
                       file=output, flush=True)
                 return False
             hint = 'Hold Right Option and say yes or no. ' if args.push_to_talk else ''
+            if target_desktop.show_step is not None:
+                target_desktop.announce(action.description, target_desktop.step_node(action))
             status.update('approval', hint + action.description)
             status.pump()
             print(f"Confirm spoken action: {action.description} [y/N] ", end="", file=output, flush=True)
-            return _confirm_action(target_desktop, '', cancel_event=stopping, status=status if panel or args.push_to_talk else None)
+            return _confirm_action(target_desktop, '', cancel_event=running or stopping, status=status if panel or args.push_to_talk else None)
         finally:
             approval_wait.clear()
             status.update('working', action.description)
@@ -358,7 +366,7 @@ def _voice_session(
     def execute(item) -> None:
         """Run one queued transcript synchronously on the main/AppKit thread."""
 
-        nonlocal draft, draft_slot, draft_hits
+        nonlocal draft, draft_slot, draft_hits, running
         goal, prefix, intended_bundle, goal_turn, speech_ended_at = item
         current_draft, draft = draft, None
         if current_draft is not None and draft_turn != goal_turn:
@@ -369,6 +377,8 @@ def _voice_session(
         if stopping.is_set():
             pending.append(goal)
             return
+        stop = running = CommandStop(stopping)
+        status.on_stop = lambda: stop.stop('you pressed Stop')
         status.update('working', goal)
         status.pump()
 
@@ -382,27 +392,31 @@ def _voice_session(
                 result = goal_report(goal)
                 result["reason"] = "No recognizable command. Say the complete command and try again."
             else:
-                result = run_goal(
-                    command,
-                    target_desktop,
-                    model=args.model,
-                    dry_run=args.dry_run,
-                    approve=approve,
-                    client=client,
-                    cancel_event=stopping,
-                    allowed_operations={"OPEN_APP", "FOCUS_APP", "STOP"} if prefix else None,
-                    intended_bundle=intended_bundle if not prefix else None,
-                    stream_app=intended_bundle if prefix else None,
-                    auto_approve_basic=args.auto_approve_basic,
-                    draft=current_draft,
-                    speech_ended_at=speech_ended_at,
-                    idle=idle,
-                    idle_end=lambda: status.thinking(False),
-                )
+                with Takeover(stop, approval_wait.is_set):
+                    result = run_goal(
+                        command,
+                        target_desktop,
+                        model=args.model,
+                        dry_run=args.dry_run,
+                        approve=approve,
+                        client=client,
+                        cancel_event=stop,
+                        allowed_operations={"OPEN_APP", "FOCUS_APP", "STOP"} if prefix else None,
+                        intended_bundle=intended_bundle if not prefix else None,
+                        stream_app=intended_bundle if prefix else None,
+                        auto_approve_basic=args.auto_approve_basic,
+                        draft=current_draft,
+                        speech_ended_at=speech_ended_at,
+                        idle=idle,
+                        idle_end=lambda: status.thinking(False),
+                    )
+                if stop.own.is_set() and result['outcome'] not in {'completed', 'dry_run'}:
+                    stopped(result, stop.why)
         except Exception as caught:
             # One broken goal must not end the session; report it like any failed run.
             result = {"goal": goal, "outcome": "failed", "verified": False, "steps": [], "timings_ms": {},
                       "reason": f"Unexpected error ({type(caught).__name__}): {caught}"}
+        running = status.on_stop = None
         if draft_pool is not None:
             result.setdefault("draft", {"status": "none", "wait_ms": 0})
             draft_hits += result["draft"]["status"] == "hit"

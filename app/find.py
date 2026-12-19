@@ -170,6 +170,10 @@ class _Target:
     element: object
 
 
+class _Stopped(Exception):
+    """The user stopped the search; run() ends with nothing found."""
+
+
 class Finder:
     """One search of one window. `wheel(element, direction, events)` scrolls it; `guard()` raises if focus moved."""
 
@@ -180,6 +184,21 @@ class Finder:
         self.application = self.text.application(view['pid'])
         self.deadline = monotonic() + FIND_SECONDS
         self.sent = False
+
+    def check(self):
+        """Before every scroll: still the same window, and not told to stop."""
+
+        if self.cancelled():
+            raise _Stopped
+        self.guard()
+
+    def pause(self, seconds):
+        """Wait for the page, but end at once when told to stop."""
+
+        for _ in range(max(1, round(seconds / 0.05))):
+            if self.cancelled():
+                raise _Stopped
+            sleep(min(seconds, 0.05))
 
     def frame(self, node):
         geometry = self.desktop.interactions.geometry
@@ -316,7 +335,7 @@ class Finder:
             # Chromium answers the first question about a point from an old picture, then asks the page.
             for point in points:
                 self.hit(point)
-            sleep(0.1)
+            self.pause(0.1)
         return any((hit := self.hit(point)) is not None and self._same_text(hit, piece) for point in points)
 
     def hit(self, point):
@@ -356,7 +375,7 @@ class Finder:
         return max(sizes, default=0) - frame[axis + 2]
 
     def set_bar(self, bar, value):
-        self.guard()
+        self.check()
         self.sent = True
         return self.ax.AXUIElementSetAttributeValue(bar, 'AXValue', min(max(value, 0.0), 1.0)) == 0
 
@@ -381,11 +400,11 @@ class Finder:
                 off = box[axis] + box[axis + 2] / 2 - frame[axis] - frame[axis + 2] / 2
                 if axis == 1 or abs(off) > frame[axis + 2] / 2:
                     moved = self.set_bar(bar, value + off / slack) or moved
-            sleep(0.1)
+            self.pause(0.1)
         return moved and self.settled(match)
 
     def show(self, piece):
-        self.guard()
+        self.check()
         self.sent = True
         self.ax.AXUIElementPerformAction(piece.node, 'AXScrollToVisible')
 
@@ -398,7 +417,7 @@ class Finder:
                 return True
             place = self.box(match.pieces[0], match.spans[0])
             last, rest = place, rest + 1 if place == last else 0
-            sleep(0.1)
+            self.pause(0.1)
         return False
 
     def area(self):
@@ -422,7 +441,7 @@ class Finder:
                 self.turn(direction)
 
     def turn(self, direction, events=5):
-        self.guard()
+        self.check()
         self.sent = True
         # Aim at the part of the page in view, which is its scroll area's frame.
         holder = self.holder if self.holder is not None and self.text.read(self.holder, 'AXRole') == 'AXScrollArea' else None
@@ -437,7 +456,7 @@ class Finder:
                 return
             at = len(web) * (SWEEP - 1 - i if direction > 0 else i) // SWEEP
             self.show(web[at])
-            sleep(0.04)
+            self.pause(0.04)
 
     def look(self):
         """Read the window; a visible match, if any, and every equally good one."""
@@ -481,7 +500,7 @@ class Finder:
         for _ in range(MAX_PAGES):
             before = self.texts()
             step(direction, events)
-            sleep(0.3)
+            self.pause(0.3)
             found = self.look()
             if found[0] is not None or self.over():
                 return found
@@ -490,7 +509,7 @@ class Finder:
                 # Nothing in common: rows between the two views went by unread. Go back and take smaller steps.
                 step(-direction, 3)
                 events = 2
-                sleep(0.2)
+                self.pause(0.2)
                 found = self.look()
                 if found[0] is not None:
                     return found
@@ -506,8 +525,14 @@ class Finder:
         self.set_bar(self.outer, (value or 0) + direction * (0.16 * events * frame[3] / slack if slack > 0 else 0.1))
 
     def run(self):
-        """The first match that can be shown, or None once the content ends or the limits are reached."""
+        """The first match that can be shown, or None once the content ends, the limits are reached or the user stops it."""
 
+        try:
+            return self._run()
+        except _Stopped:
+            return None, []
+
+    def _run(self):
         self.hidden, self.element = set(), self.area()
         self.holder = self.outer = None
         if self.element is not None:
@@ -537,13 +562,13 @@ class Finder:
         for _ in range(MAX_PAGES):
             before = self.texts()
             self.to_end(self.pieces, direction)
-            sleep(0.3)
+            self.pause(0.3)
             found = self.look()
             if found[0] is not None or self.over():
                 return found
             if self.texts() == before:
                 self.sweep(self.pieces, direction)
-                sleep(0.3)
+                self.pause(0.3)
                 found = self.look()
                 if found[0] is not None or self.over():
                     return found
@@ -551,7 +576,7 @@ class Finder:
                     break  # everything is loaded and none of it matches
             if set(before) - set(self.texts()):
                 self.to_end(self.pieces, -direction)
-                sleep(0.3)
+                self.pause(0.3)
                 found = self.step_through(direction, self.bar_step if self.outer is not None else self.turn)
                 if found[0] is not None or self.over():
                     return found
@@ -563,10 +588,10 @@ class Finder:
             self.set_bar(self.outer, 0.0)
         else:
             self.to_end(self.pieces, -1)
-        sleep(0.1)
+        self.pause(0.1)
         before = self.texts()
         self.turn(1, 2)
-        sleep(0.3)
+        self.pause(0.3)
         found = self.look()
         return found if found[0] is not None or self.texts() == before else self.step_through(1, self.turn)
 

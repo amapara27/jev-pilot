@@ -267,6 +267,7 @@ def run_goal(goal: str, desktop: object, **options) -> dict[str, object]:
     # A restricted run (dry run, streaming clause, queued app) never reaches the generic loop.
     restricted = bool(options.get('dry_run') or options.get('allowed_operations') is not None
                       or options.get('stream_app') or options.get('intended_bundle'))
+    desktop.cancel_event = options.get('cancel_event')
     chosen = route(goal, desktop)
     if restricted and chosen == 'generic':
         chosen = 'fast'
@@ -298,8 +299,8 @@ def run_goal(goal: str, desktop: object, **options) -> dict[str, object]:
             report['effect_sent'] = any(item['effect_sent'] for item in report['steps'])
         report.update(outcome='failed', reason=str(error))
     except KeyboardInterrupt:
-        if options.get('cancel_event') is not None:
-            options['cancel_event'].set()
+        if cancel is not None and not cancel.is_set():
+            cancel.set()  # Control-C; a stopped command is already set and must not end the session
         report.update(outcome='cancelled', reason='Interrupted; any already sent effect cannot be undone.')
     except Exception as error:
         report.update(outcome='failed', reason=f'Native or provider integration failed ({type(error).__name__}).')
@@ -781,7 +782,7 @@ def _run_fast_path(
         report["reason"] = str(error)
         report["handoff"] = getattr(error, 'handoff', False)
     except KeyboardInterrupt:
-        if cancel_event is not None:
+        if cancel_event is not None and not cancel_event.is_set():
             cancel_event.set()  # Ctrl-C also ends a voice session instead of only this goal
         report["outcome"] = "cancelled"
         report["reason"] = "Interrupted; any already sent effect cannot be undone."

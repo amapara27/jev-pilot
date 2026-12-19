@@ -42,6 +42,12 @@ Text goes straight from what was read into the named app through `generic._type`
 
 It stops without pasting when the app is unknown, a terminal or already in front; when another app comes forward; when paragraphs, links or text boxes match equally well; and for password boxes. It never presses Enter. Text goes at a caret the user placed, otherwise at the end. Only TextEdit gets a new document when none is open.
 
+### Stop and step preview
+
+In a voice session each command has its own stop signal (`app/stop.py`), so stopping one keeps the session listening. It is set by the panel's Stop button, by saying "stop" or "cancel", or by the user taking over: a key press, a click or a deliberate mouse move. Takeover reads macOS's hardware event counters, which need no permission and don't count the keys this app posts. Answering an approval is not taking over. User scrolling is not noticed, because the app's own wheel events count as hardware.
+
+`MacDesktop.execute` is the one place both loops send from. It shows the step on the panel, outlines its target in a click-through window, and checks the stop signal last, so nothing is sent after a stop. A step already sent can't be taken back; the report names what was done. The preview never delays a step.
+
 ### Other controls
 
 `NativeInteractions` offers `delete_last_word` and `new_paragraph` through the existing Jev-selected KEYBOARD_ACTION path. Word deletion computes a local UTF-16 range before a collapsed caret, proves the selected range and unchanged editor value before replacing it, and verifies exact remaining text/caret. Paragraph insertion uses the guarded native text writer. Only a standalone delete-last-word request is exempt from the destructive-goal block.

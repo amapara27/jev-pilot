@@ -30,6 +30,9 @@ class Mac:
             return 'AXTextArea'
         return self.selected if node == 'focused' and name == 'AXSelectedText' else None
 
+    def announce(self, text, node=None):
+        pass
+
     def frontmost(self):
         pid = 1 if self.bundle == 'com.apple.Safari' else 2
         return SimpleNamespace(processIdentifier=lambda: pid, bundleIdentifier=lambda: self.bundle)

@@ -22,7 +22,8 @@ STATES = {'loading': ('Loading', 'hourglass', 'secondaryLabelColor'),
           'cancelled': ('Cancelled', 'xmark.circle', 'secondaryLabelColor')}
 
 
-BUTTONS = 32  # height of the Approve/Deny row, shown only while an approval waits
+BUTTONS = 32  # height of the button row: Approve/Deny while an approval waits, Stop while a command runs
+OUTLINE_SECONDS = 1.0  # how long a step's target stays outlined
 
 
 class _Button(Cocoa.NSButton):
@@ -40,6 +41,9 @@ class _Answer(Cocoa.NSObject):
 
     def deny_(self, sender):
         self.answer(False)
+
+    def stop_(self, sender):
+        self.stop()
 
 
 def label(size, weight, color):
@@ -60,6 +64,8 @@ class VoiceStatus:
         self.shown = None
         self.answer = None
         self.badges = []
+        self.outline = None
+        self.on_stop = None  # set while a command runs
         self.approval_started = None
         if not enabled:
             return
@@ -100,8 +106,9 @@ class VoiceStatus:
         self.detail.setMaximumNumberOfLines_(3)
         self.target = _Answer.alloc().init()
         self.target.answer = self._answer
+        self.target.stop = lambda: self.on_stop and self.on_stop()
         self.buttons = []
-        for title, action, key in (('Deny', 'deny:', '\x1b'), ('Approve', 'approve:', '\r')):
+        for title, action, key in (('Deny', 'deny:', '\x1b'), ('Approve', 'approve:', '\r'), ('Stop', 'stop:', '')):
             button = _Button.buttonWithTitle_target_action_(title, self.target, action)
             button.setKeyEquivalent_(key)
             button.setHidden_(True)
@@ -168,6 +175,48 @@ class VoiceStatus:
             answer, self.answer = self.answer, None
             return answer
 
+    @staticmethod
+    def overlay(x, y, width, height):
+        """A click-through window that never takes focus, in Cocoa coordinates."""
+
+        panel = Cocoa.NSPanel.alloc().initWithContentRect_styleMask_backing_defer_(
+            Cocoa.NSMakeRect(x, y, width, height), Cocoa.NSWindowStyleMaskNonactivatingPanel |
+            Cocoa.NSWindowStyleMaskBorderless, Cocoa.NSBackingStoreBuffered, False)
+        panel.setReleasedWhenClosed_(False)
+        panel.setLevel_(Cocoa.NSFloatingWindowLevel)
+        panel.setIgnoresMouseEvents_(True)
+        panel.setHidesOnDeactivate_(False)
+        panel.setCollectionBehavior_(Cocoa.NSWindowCollectionBehaviorCanJoinAllSpaces |
+                                     Cocoa.NSWindowCollectionBehaviorFullScreenAuxiliary)
+        return panel
+
+    def show_step(self, text, frame=None):
+        """Say what happens next and outline its target; `frame` is x, y, width, height from the top left."""
+
+        with self.lock:
+            if self.state in {'working', 'thinking', 'approval'}:
+                self.message = text if self.state != 'approval' else self.message
+        self.hide_outline()
+        if frame is not None and self.panel is not None:
+            x, y, width, height = frame
+            top = Cocoa.NSScreen.screens()[0].frame().size.height
+            self.outline = self.overlay(x - 4, top - y - height - 4, width + 8, height + 8)
+            self.outline.setOpaque_(False)
+            self.outline.setBackgroundColor_(Cocoa.NSColor.clearColor())
+            view = self.outline.contentView()
+            view.setWantsLayer_(True)
+            view.layer().setBorderWidth_(3)
+            view.layer().setCornerRadius_(6)
+            view.layer().setBorderColor_(Cocoa.NSColor.controlAccentColor().CGColor())
+            self.outline.orderFrontRegardless()
+            self.outline_expires = monotonic() + OUTLINE_SECONDS
+        self.pump()
+
+    def hide_outline(self):
+        if self.outline is not None:
+            self.outline.close()
+            self.outline = None
+
     def show_badges(self, positions):
         """Place click-through numbers in global AX coordinates without activating the app."""
 
@@ -184,15 +233,7 @@ class VoiceStatus:
             while (x // 26, y // 20) in occupied:
                 x += 26
             occupied.add((x // 26, y // 20))
-            badge = Cocoa.NSPanel.alloc().initWithContentRect_styleMask_backing_defer_(
-                Cocoa.NSMakeRect(x, y, 26, 20), Cocoa.NSWindowStyleMaskNonactivatingPanel |
-                Cocoa.NSWindowStyleMaskBorderless, Cocoa.NSBackingStoreBuffered, False)
-            badge.setReleasedWhenClosed_(False)
-            badge.setLevel_(Cocoa.NSFloatingWindowLevel)
-            badge.setIgnoresMouseEvents_(True)
-            badge.setHidesOnDeactivate_(False)
-            badge.setCollectionBehavior_(Cocoa.NSWindowCollectionBehaviorCanJoinAllSpaces |
-                                         Cocoa.NSWindowCollectionBehaviorFullScreenAuxiliary)
+            badge = self.overlay(x, y, 26, 20)
             badge.setBackgroundColor_(Cocoa.NSColor.colorWithSRGBRed_green_blue_alpha_(0.1, 0.22, 0.52, 1))
             field = label(13, Cocoa.NSFontWeightBold, 'whiteColor')
             field.setAlignment_(Cocoa.NSTextAlignmentCenter)
@@ -209,6 +250,8 @@ class VoiceStatus:
             return
         if self.badges and monotonic() >= self.badges_expire:
             self.show_badges([])
+        if self.outline is not None and self.state != 'approval' and monotonic() >= self.outline_expires:
+            self.hide_outline()
         with self.lock:
             state, message = self.state, self.message
         if (state, message) == self.shown:
@@ -224,10 +267,11 @@ class VoiceStatus:
         self.detail.setStringValue_(compact if len(compact) <= 150 else compact[:147] + '…')
         self.detail.setHidden_(not compact)
         self.detail.setAccessibilityHelp_(message)
-        asking = state == 'approval'
+        wanted = {'Deny', 'Approve'} if state == 'approval' else {'Stop'} if state in {'working', 'thinking'} and self.on_stop else set()
         for button in self.buttons:
-            button.setHidden_(not asking)
-        # Clicks pass through to the app below except while Approve/Deny are shown.
+            button.setHidden_(button.title() not in wanted)
+        asking = bool(wanted)
+        # Clicks pass through to the app below except while buttons are shown.
         self.panel.setIgnoresMouseEvents_(not asking)
         self.layout(bool(compact), asking)
         self.panel.displayIfNeeded()
@@ -252,7 +296,7 @@ class VoiceStatus:
         self.brand.setFrame_(Cocoa.NSMakeRect(self.width - PAD - 72, top + 1, 72, 16))
         self.detail.setFrame_(Cocoa.NSMakeRect(text_x, bottom, text_width, detail_height))
         right = self.width - PAD
-        for button in reversed(self.buttons):
+        for button in reversed([button for button in self.buttons if not button.isHidden()]):
             button.sizeToFit()
             size = button.frame().size
             right -= max(size.width, 84)
@@ -274,6 +318,7 @@ class VoiceStatus:
         """Release the timer and panel on every session exit."""
 
         self.show_badges([])
+        self.hide_outline()
         if self.timer is not None:
             self.timer.invalidate()
         if self.panel is not None:
