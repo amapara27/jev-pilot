@@ -29,6 +29,7 @@ from .interactions import BROWSER_COMMANDS, MENU_LABELS, QUOTES
 from .safety import disposition, requires_confirmation
 from .semantics import extract_payloads
 from .text_input import TERMINALS, TextInputError, expected_insertion, native_true
+from .transfer import carry, transfer_request
 from .web_navigation import BROWSER_BUNDLES, CHROMIUM_CLICK_BROWSERS, browser_url, normalize_web_url, search_url
 
 MAX_STEPS = 6
@@ -694,6 +695,13 @@ def _safe(text, node):
     return text.safe_ancestry(node)
 
 
+def _expected(bundle, field, words):
+    """What the box must hold after the insertion. Claude and Codex show a final break that is not part of the message."""
+
+    value = field.value.removesuffix('\n') if bundle in AGENTS.values() and field.selection[0] < len(field.value) else field.value
+    return expected_insertion(value, field.selection, words)
+
+
 def _type(desktop, element, words):
     """Type through the shared insertion path: secure-field, focus, control-character and exact-value checks apply."""
 
@@ -718,7 +726,7 @@ def _type(desktop, element, words):
         raise TextInputError('The field gave no readable text and caret to check typing against; no text was sent.')
     text.scan_composer = element.bundle in AGENTS.values()
     text.insert(field, words, focused)
-    expected = expected_insertion(field.value, field.selection, words)
+    expected = _expected(element.bundle, field, words)
     deadline = monotonic() + 1
     while text.read(element.element, 'AXValue') not in (expected, expected + '\n'):  # ProseMirror keeps a final break
         if monotonic() >= deadline:
@@ -1040,6 +1048,9 @@ def _local_decision(verb, target, label):
 def run(report, goal, desktop, *, ask, approve, cancel_event=None, auto_approve_basic=False, timing=None):
     """Observe, let Jev choose one step, check safety, act, and keep only observed effects. Mutates the report."""
 
+    copying = transfer_request(goal)
+    if copying and not report['steps']:
+        return carry(report, desktop, copying, cancel_event=cancel_event, timing=timing)
     report.update(generic=True, outcome='failed', reason='')
     history, done = [], set()
     for step in report['steps']:

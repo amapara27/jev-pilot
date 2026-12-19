@@ -102,9 +102,15 @@ def press_player(name):
     """Setup presses YouTube's own button; a typed shortcut depends on page focus."""
 
     import ApplicationServices as AX
-    node = next((n for n in ax_nodes('com.apple.Safari', 8000)
-                 if ax(n, 'AXRole') == 'AXButton' and ax(n, 'AXDescription') == name), None)
-    if node is None or AX.AXUIElementPerformAction(node, 'AXPress'):
+    label = re.compile(rf'{name}(?: \([kmf]\)| keyboard shortcut [kmf])')
+
+    def find():
+        node = next((n for n in ax_nodes('com.apple.Safari', 8000)
+                     if ax(n, 'AXRole') == 'AXButton' and label.fullmatch(ax(n, 'AXDescription') or '')), None)
+        return node is not None, node
+
+    found, node = wait_for(find)  # YouTube redraws its controls as playback starts
+    if not found or AX.AXUIElementPerformAction(node, 'AXPress'):
         raise RuntimeError(f'YouTube showed no {name} button; no command was sent.')
 
 
@@ -112,13 +118,16 @@ def video(f, *, playing=True):
     visit(f, VIDEO)
     if not wait_for(lambda: ('pause' in player() and VIDEO_LENGTH in player().get('length', ''), None), 20)[0]:
         raise RuntimeError('YouTube did not start the fixture video (an ad may be playing); no command was sent.')
+    # The mute button appears up to a couple of seconds after playback starts.
+    if not wait_for(lambda: (bool({'mute', 'unmute'} & player().keys()), None), 10)[0]:
+        raise RuntimeError('YouTube showed no mute button; no command was sent.')
     if 'unmute' in player():
-        press_player('Unmute (m)')
+        press_player('Unmute')
     if not playing:
         # A pause pressed at 0:00, before playback really begins, does not stick.
         if not wait_for(lambda: (player().get('time', 0) > 0, None), 10)[0]:
             raise RuntimeError('The fixture video did not start playing; no command was sent.')
-        press_player('Pause (k)')  # its paused label is checked through player()
+        press_player('Pause')  # its paused label is checked through player()
         if not wait_for(lambda: ('play' in player(), None))[0]:
             raise RuntimeError('The fixture video did not pause; no command was sent.')
     return player()

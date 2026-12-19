@@ -167,6 +167,7 @@ Stop by saying **“stop listening,” “stop pilot,”** or **“quit pilot.�
 | Edit a sentence | “replace Tuesday with Wednesday” · “select the last sentence” |
 | Get local suggestions | “what can I say here?” |
 | Edit with the clipboard | “copy” · “cut” · “paste” |
+| Copy between apps | “copy this and paste it in TextEdit” · “copy the refund policy paragraph into my note” · “copy the link to the first result” |
 | Undo or redo | “undo” · “redo” |
 | Browser tabs | “open a new tab” · “go to the next tab” · “go to the previous tab” · “switch to the GitHub tab” · “close this tab” |
 | Browser history | “go back” · “go forward” · “reload the page” |

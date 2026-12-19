@@ -21,6 +21,7 @@ from .verification import verify_action, editor_readiness, note_body, same_creat
 from .semantics import SemanticError, SemanticMenu, PREPARATION_OPERATIONS, TYPING_START, required_workflow_operations
 from .text_input import TextInputError
 from .targeting import local_help, selected_text, clear_numbers, display_numbers
+from .transfer import transfer_request
 from .web_navigation import SITE_NAMES, WEB_OPERATIONS, search_url
 from .interactions import BROWSER_COMMANDS, QUOTES, WINDOW_COMMANDS, command_actions, action_operation
 from .find import find_request
@@ -212,6 +213,8 @@ def route(goal, desktop):
         return 'blocked'
     if key in LOCAL or LEARN.fullmatch(goal):
         return 'local'
+    if transfer_request(goal):
+        return 'generic'
     if find_request(goal):
         front = desktop.frontmost()
         # While Finder is in front, an unnamed "find" is a file search, as before.

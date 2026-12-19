@@ -441,8 +441,8 @@ class NativeText:
             raise TextInputError("The focused field has no readable text/caret baseline.")
         if len(expected_insertion(target.value, target.selection, text)) > MAX_VALUE_CHARACTERS:
             raise TextInputError("The insertion exceeds the local document verification limit.")
-        # Safari and Chromium can acknowledge AXSelectedText on a web input without inserting text.
-        safari_keyboard = target.bundle_id in CLICK_BROWSERS and target.role == "AXTextField" and target.keyboard_writable
+        # Safari and Chromium can acknowledge AXSelectedText on a web text box without inserting text.
+        safari_keyboard = target.bundle_id in CLICK_BROWSERS and target.role in {"AXTextField", "AXTextArea"} and target.keyboard_writable
         controls = [character for character in text if unicodedata.category(character) == "Cc" or character in "\u2028\u2029"]
         # Deliver ordinary ProseMirror input events without replacing the editor's full value.
         agent_keyboard = (self.scan_composer and not controls and target.keyboard_writable

@@ -213,7 +213,9 @@ class Finder:
             if role in PRESSABLE:
                 press = node
             else:
-                block = visited if role not in VALUED else block
+                # Bold or italic words are a group of their own in Chromium, yet part of the paragraph around them.
+                styled = role == 'AXGroup' and str(read(node, 'AXSubrole') or '').endswith('StyleGroup')
+                block = visited if role not in VALUED and not styled else block
             children = read(node, 'AXChildren') or ()
             value = read(node, 'AXValue') if role in VALUED else None
             if role in FIELDS and not value:

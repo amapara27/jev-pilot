@@ -34,6 +34,14 @@ It reports success only when the words' own box is inside every scroll area arou
 
 With no match it goes to the end of the content, passes back through it so late sections can load, pages through lists that keep only visible rows, and tries a panel inside the page. It stops after 20 seconds or on cancel, and puts the page back where it was when it can. "Find X and click it" presses the link or button holding the words; it asks first when the label is risky or several controls match.
 
+### Copy and paste across apps
+
+"Copy the refund policy paragraph and paste it in TextEdit" runs in `app/transfer.py`, without asking Jev; the copied text never leaves the Mac or enters a report. It copies a selection, a paragraph named by its words, a link's address or the page address. Plain "copy", "copy this" and "copy this into a new note" keep their own paths.
+
+Text goes straight from what was read into the named app through `generic._type`, which checks that the box holds exactly its old text plus the new. Two cases borrow the clipboard and put it back: a selection on a web page (Chrome's accessibility text loses paragraph breaks and Safari's is missing, so the app's own Copy is used), and a multi-line box that takes no direct insertion (Command-V). "Copy X" alone leaves X on the clipboard.
+
+It stops without pasting when the app is unknown, a terminal or already in front; when another app comes forward; when paragraphs, links or text boxes match equally well; and for password boxes. It never presses Enter. Text goes at a caret the user placed, otherwise at the end. Only TextEdit gets a new document when none is open.
+
 ### Other controls
 
 `NativeInteractions` offers `delete_last_word` and `new_paragraph` through the existing Jev-selected KEYBOARD_ACTION path. Word deletion computes a local UTF-16 range before a collapsed caret, proves the selected range and unchanged editor value before replacing it, and verifies exact remaining text/caret. Paragraph insertion uses the guarded native text writer. Only a standalone delete-last-word request is exempt from the destructive-goal block.
