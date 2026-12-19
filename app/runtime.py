@@ -23,6 +23,7 @@ from .text_input import TextInputError
 from .targeting import local_help, selected_text, clear_numbers, display_numbers
 from .web_navigation import SITE_NAMES, WEB_OPERATIONS, search_url
 from .interactions import BROWSER_COMMANDS, QUOTES, WINDOW_COMMANDS, command_actions, action_operation
+from .find import find_request
 from .generic import eligible, run as run_generic
 
 
@@ -211,6 +212,11 @@ def route(goal, desktop):
         return 'blocked'
     if key in LOCAL or LEARN.fullmatch(goal):
         return 'local'
+    if find_request(goal):
+        front = desktop.frontmost()
+        # While Finder is in front, an unnamed "find" is a file search, as before.
+        if front is None or front.bundleIdentifier() != 'com.apple.finder' or not re.match(r'\W*(?:\w+\s+){0,3}?(?:find|locate)\b', goal, re.I):
+            return 'generic'
     if not eligible(raw):
         return 'click'
     if not goal.strip():

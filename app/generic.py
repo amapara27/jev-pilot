@@ -22,6 +22,7 @@ from typesafe_sdk import Choice
 from .agent_control import AGENTS
 from .app_catalog import APP_ALIASES
 from .commands import ORDINALS, ordinal, spoken_number
+from .find import Finder, ambiguous, find_request
 from .decision import MAX_CHOICE_OPTIONS, JevCallError, _validate_answer
 from .models import ActionCandidate, JevDecision
 from .interactions import BROWSER_COMMANDS, MENU_LABELS, QUOTES
@@ -739,7 +740,7 @@ def _scroll_bar(text, element, direction):
     return target != value and text.ax.AXUIElementSetAttributeValue(bar, 'AXValue', target) == 0
 
 
-def _wheel(desktop, element, direction):
+def _wheel(desktop, element, direction, events=SCROLL_EVENTS):
     """Wheel events at the area's centre; the pointer does not move, and only the front window is under that point."""
 
     kinds = desktop.text.ax
@@ -751,7 +752,7 @@ def _wheel(desktop, element, direction):
     if not q.CGPreflightPostEventAccess():
         raise TextInputError('macOS denied scroll events; no effect was sent.')
     center = (origin[0] + size[0] / 2, origin[1] + size[1] / 2)
-    for _ in range(SCROLL_EVENTS):
+    for _ in range(events):
         event = q.CGEventCreateScrollWheelEvent(None, q.kCGScrollEventUnitPixel, 1, direction * SCROLL_PIXELS)
         q.CGEventSetLocation(event, center)
         q.CGEventPost(q.kCGHIDEventTap, event)
@@ -994,6 +995,48 @@ def _settled(desktop, view, useful=lambda view: frozenset(), results=False):
     return view
 
 
+def _find(report, goal, desktop, request, cancel_event):
+    """The Find step: local, so Jev is not asked and no page text leaves the Mac. Returns (match, unclear)."""
+
+    view = observe(desktop)
+    if view['window'] is None:
+        raise TextInputError('No window is in front to look in.')
+    _loaded(desktop, view)
+    view, deadline = observe(desktop), monotonic() + SETTLE_PAGE_SECONDS
+    while view['browser'] and not view['pages'] and monotonic() < deadline:
+        sleep(0.2)  # a browser that just opened has not published its page yet
+        view = observe(desktop)
+    desktop.generic_view = view
+
+    def guard():
+        front = desktop.frontmost()
+        window = desktop.text.read(desktop.text.application(view['pid']), 'AXFocusedWindow')
+        if front is None or int(front.processIdentifier()) != view['pid'] or window is None or not desktop.text.equal(window, view['window']):
+            raise TextInputError('Another app or window came forward while looking; nothing further was sent.', effect_sent=finder.sent)
+
+    finder = Finder(desktop, view, request, wheel=lambda *turn: _wheel(desktop, *turn), guard=guard,
+                    cancelled=lambda: cancel_event is not None and cancel_event.is_set())
+    decision = _local_decision('FIND', 'text', request.phrase)
+    step = {'index': len(report['steps']) + 1, 'decision': decision.to_dict(), 'effect_sent': False, 'verified': False, 'generic': True}
+    report['steps'].append(step)
+    report['decision'] = step['decision']
+    match, best = finder.run()
+    step.update(effect_sent=finder.sent, verified=match is not None,
+                verification={'reason': 'exact_effect' if match else 'not_found', 'changed': ['visible'] if match else []})
+    report['effect_sent'] = report['effect_sent'] or finder.sent
+    report['verified'] = match is not None
+    return match, match is not None and ambiguous(desktop.text, match, best)
+
+
+def _local_decision(verb, target, label):
+    """A step native code settled on its own, in the shape every report step has."""
+
+    return JevDecision(selected_candidate=None, semantic={'operation': 'GENERIC_' + verb, 'target_id': target, 'payload_id': 'none',
+                                                          'target': {'label': label}},
+                       probabilities={}, factor_confidences={}, confidence=1.0, model='local', request_id=None,
+                       input_tokens=None, output_tokens=None, latency_milliseconds=0)
+
+
 def run(report, goal, desktop, *, ask, approve, cancel_event=None, auto_approve_basic=False, timing=None):
     """Observe, let Jev choose one step, check safety, act, and keep only observed effects. Mutates the report."""
 
@@ -1007,6 +1050,24 @@ def run(report, goal, desktop, *, ask, approve, cancel_event=None, auto_approve_
             history.append({'verb': operation, 'target': target.get('label') or target.get('name') or step['decision']['semantic']['target_id'],
                             'changed': ['verified']})
             done |= {'OPEN_SEARCH'} if operation in {'SEARCH_WEB', 'OPEN_WEBSITE'} else {'OPEN_APP'} if 'APP' in operation else set()
+    looking, match, unclear = find_request(goal), None, False
+    if looking and not history:
+        match, unclear = _find(report, goal, desktop, looking, cancel_event)
+        if timing:
+            timing('find')
+        if cancel_event is not None and cancel_event.is_set():
+            report.update(outcome='cancelled', reason='Stopped while looking.')
+            return report
+        if match is None:
+            report.update(outcome='incomplete', reason=f"I couldn't find “{looking.phrase}” in this window.")
+            return report
+        if not looking.then:
+            report.update(outcome='completed', verified=True, completion_scope='generic_effects',
+                          reason=f'“{looking.phrase}” is in view.')
+            return report
+        history.append({'verb': 'FIND', 'target': looking.phrase, 'changed': ['visible'],
+                        'did': f'Found {looking.phrase!r}; it is in view.'})
+    pressing = match is not None and looking.press
     apps = _apps(desktop, goal)
     clicking = bool(CLICKING.search(_unquoted(goal)))
     position = ordinal(goal)  # designates once, on the page where it was said
@@ -1045,6 +1106,15 @@ def run(report, goal, desktop, *, ask, approve, cancel_event=None, auto_approve_
             timing('settle')
         report.setdefault('generic_observations', []).append(view['diagnostics'])
         verified_steps = [s['decision']['semantic']['operation'] for s in report['steps'] if s['verified']]
+        if pressing:
+            # "click it" means the link or button the found words belong to; nothing is left for Jev to choose.
+            node = next((piece.press for piece in match.pieces if piece.press is not None), None)
+            element = next((e for e in view['elements'] if node is not None and 'PRESS' in e.verbs
+                            and desktop.text.equal(e.element, node)), None)
+            if element is None:
+                report.update(outcome='incomplete', verified=False,
+                              reason=f'“{looking.phrase}” is in view, but it is not a link or button; nothing was clicked.')
+                return report
         elements = None
         if position is not None and not history and not any(e.state.get('position') == position for e in view['elements']):
             # A request that points at a result waits for the results to load.
@@ -1069,18 +1139,22 @@ def run(report, goal, desktop, *, ask, approve, cancel_event=None, auto_approve_
             elif position is None:
                 elements = [e for e in elements if e.state.get('position') in (None, first)]
             elements = _rank(goal, elements)[:16] if clicking else elements
-        if len(elements if elements is not None else view['elements']) > MAX_CHOICE_OPTIONS - 1:
+        if not pressing and len(elements if elements is not None else view['elements']) > MAX_CHOICE_OPTIONS - 1:
             elements, area = choose_area(goal, {**view, 'elements': elements or view['elements']}, {'transcription': goal, 'desktop_state': {
                 'active_application': {'name': view['name'], 'bundle_identifier': view['bundle']},
                 'verified_steps': verified_steps, 'history': history}}, ask)
             report['steps'].append({'index': len(report['steps']) + 1, 'decision': area.to_dict(),
                                     'effect_sent': False, 'verified': False, 'generic': True})
             area_confidence = area.confidence
-        verb, target, payload, payloads, decision = decide(goal, view, history, verified_steps, ask, apps, elements,
-                                                           withheld=done & {'OPEN_SEARCH', 'OPEN_APP'}
-                                                           | ({'KEY'} if history and history[-1]['verb'] != 'TYPE' else set())
-                                                           | ({'TYPE'} if typed else set()),
-                                                           area_confidence=area_confidence)
+        if pressing:
+            verb, target, payload, payloads = 'PRESS', element.id, 'none', {'none': {}}
+            decision = _local_decision(verb, target, element.label)
+        else:
+            verb, target, payload, payloads, decision = decide(goal, view, history, verified_steps, ask, apps, elements,
+                                                               withheld=done & {'OPEN_SEARCH', 'OPEN_APP'}
+                                                               | ({'KEY'} if history and history[-1]['verb'] != 'TYPE' else set())
+                                                               | ({'TYPE'} if typed else set()),
+                                                               area_confidence=area_confidence)
         typed, area_confidence = False, None
         if decision is None:
             report.update(outcome='completed', verified=True, completion_scope='generic_effects',
@@ -1107,6 +1181,8 @@ def run(report, goal, desktop, *, ask, approve, cancel_event=None, auto_approve_
         step['decision'] = report['decision'] = decision.to_dict()
         element = next((e for e in view['elements'] if e.id == target), None)
         verdict = judge(goal, element, action, decision.confidence, auto_approve_basic=auto_approve_basic)
+        if pressing and unclear and verdict == 'allow':
+            verdict = 'confirm'  # the words match more than one control
         report['safety'] = verdict
         if verdict == 'deny':
             report.update(outcome='blocked', reason='This action is outside the local safety boundary.')
@@ -1160,6 +1236,10 @@ def run(report, goal, desktop, *, ask, approve, cancel_event=None, auto_approve_
             # Jev said this step would finish the request, and it took effect: skip the re-scan and the "done?" request.
             report.update(outcome='completed', verified=True, completion_scope='generic_effects',
                           reason='Jev expected this step to finish the request and it took effect; exact completion is not proven.')
+            return report
+        if pressing:
+            report.update(outcome='completed', verified=True, completion_scope='generic_effects',
+                          reason=f'“{looking.phrase}” was found and pressed; exact completion is not proven.')
             return report
         if element is not None and 'position' in element.state:
             # "the second one" names exactly one target; acting on it completes the request.
