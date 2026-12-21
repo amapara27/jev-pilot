@@ -19,7 +19,7 @@ from .commands import SELECTIONS, ordinal
 from .find import Find, Finder, KIND_NOUN, _tokens, match_text, matches
 from .interactions import QUOTES
 from .web_navigation import BROWSER_BUNDLES
-from .text_input import MAX_VALUE_CHARACTERS, TERMINALS, TEXT_ROLES, TextInputError, utf16_length
+from .text_input import MAX_VALUE_CHARACTERS, TERMINALS, TEXT_ROLES, TextInputError, expected_after, utf16_length
 
 WAIT_SECONDS = 4.0
 KEY_C, KEY_V = 8, 9  # ponytail: ANSI key positions; look them up in the layout if Dvorak users need this
@@ -59,6 +59,7 @@ class Transfer:
     app: str = ''
     box: str = ''
     new: bool = False  # "a new TextEdit document"
+    hint: str = ''     # "message", "chat": the kind of box, or the name of one
 
 
 def transfer_request(goal):
@@ -85,7 +86,8 @@ def transfer_request(goal):
     plain.new = bool(re.match(r'(?:(?:a|the)\s+)?(?:brand\s+)?new\s', to, re.I))
     box = BOX.fullmatch(to)
     if box:
-        to, plain.box = box['app'], '' if MESSAGE.fullmatch(box['label']) else box['label']
+        kind = MESSAGE.fullmatch(box['label'])
+        to, plain.box, plain.hint = box['app'], '' if kind else box['label'], box['label'] if kind else ''
     plain.app = 'Notes' if NOTE.fullmatch(to) else re.sub(
         r"^(?:(?:the|my|a|an)\s+)?(?:(?:brand\s+)?new\s+|open\s+|blank\s+)?|(?:'s)?\s+(?:app|window|document|chat|conversation|file)$", '', to, flags=re.I).strip()
     inside = re.fullmatch(r"(?:document|note|file|window|chat|message)\s+(?:in|on)\s+(.+)", plain.app, re.I)
@@ -347,6 +349,10 @@ class Carrier:
             if len(found) != 1:
                 raise Refused(f'{"More than one" if found else "No"} box in {name} matches “{self.request.box}”; nothing was pasted.')
             return found[0]
+        if self.request.hint:
+            called = [e for e in boxes if e.label.strip(' :*').casefold() == self.request.hint.casefold()]
+            if len(called) == 1:
+                return called[0]
         if view['bundle'] in NEW_DOCUMENT:
             boxes = [e for e in boxes if e.role == 'AXTextArea']  # its Open window has a name field for every file
         focused = [e for e in boxes if e.state.get('focused')]
@@ -363,7 +369,8 @@ class Carrier:
         application = self.text.application(pid)
         node, window = read(application, 'AXFocusedUIElement'), read(application, 'AXFocusedWindow')
         role = read(node, 'AXRole') if node is not None else None
-        if (self.request.box or self.request.new or front != bundle or bundle in BROWSER_BUNDLES or window is None or role not in TEXT_ROLES
+        named = self.request.hint and bundle not in AGENTS.values()  # it may name a box other than the one with the cursor
+        if (self.request.box or named or self.request.new or front != bundle or bundle in BROWSER_BUNDLES or window is None or role not in TEXT_ROLES
                 or bundle in NEW_DOCUMENT and role != 'AXTextArea' or read(node, 'AXSubrole') == 'AXSearchField'
                 or not self.text.settable(node, 'AXValue') or not self.generic._safe(self.text, node)):
             return None
@@ -463,7 +470,7 @@ class Carrier:
         field = self.text.inspect(node, view['pid'], element.bundle, element.window, focused)
         if field is None or not field.can_type or not field.focused:
             raise TextInputError('The box could not be checked before pasting; nothing was pasted.')
-        expected = self.generic._expected(element.bundle, field, text)
+        expected = expected_after(field, text)
         with borrowed_clipboard() as (board, used):
             board.clearContents()
             if not board.setString_forType_(text, NSPasteboardTypeString):

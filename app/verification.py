@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from collections import deque
+import re
 from time import monotonic, sleep
 
 from .models import ActionCandidate
 from .agent_control import AGENTS, empty_message, message_field, message_matches
-from .text_input import expected_insertion, utf16_length
-from .web_navigation import WEB_OPERATIONS, web_url_matches
+from .text_input import expected_after, utf16_length
+from .web_navigation import WEB_OPERATIONS, site, web_url_matches
 
 
 def editor_readiness(state: object) -> dict:
@@ -43,8 +45,61 @@ def same_created_note(desktop: object, created: object, state: object) -> bool:
                 and selected_notes(created) == selected_notes(state))
 
 
+CLOCK = re.compile(r'\d:\d\d')  # playback times and clocks move on their own
+SHOWN = ('AXRole', 'AXTitle', 'AXDescription', 'AXValue', 'AXSelected', 'AXChildren')
+CONTENT_NODES, CONTENT_SECONDS = 1500, 0.4
+
+
+def contents(text, window):
+    """What the window shows, in order: its texts and its controls' names and values. Local only, never sent or saved.
+
+    None when it could not all be read in time, so a cut-off reading is never mistaken for a change.
+    """
+
+    if window is None:
+        return None
+    shown, pending, deadline = [], deque([window]), monotonic() + CONTENT_SECONDS
+    for _ in range(CONTENT_NODES):
+        if not pending:
+            break
+        if monotonic() > deadline:
+            return None
+        role, *values, children = text.read_many(pending.popleft(), SHOWN)
+        # Only what can be compared: native objects differ on every read.
+        facts = tuple(v[:200] if isinstance(v, str) else v for v in values if isinstance(v, (str, int, float)))
+        if any(isinstance(v, str) and v for v in facts) and not any(isinstance(v, str) and CLOCK.search(v) for v in facts) or role in CHECKED:
+            shown.append((role, facts))
+        pending.extend(list(children or ())[:300])
+    return tuple(shown)
+
+
+CHECKED = {'AXCheckBox', 'AXRadioButton', 'AXPopUpButton', 'AXTextField', 'AXTextArea'}
+
+
+class Settled:
+    """Whether the window now shows something else, and has stopped changing: an advert or a loading page keeps moving."""
+
+    def __init__(self, text, window):
+        self.text, self.window = text, window
+        self.title = text.read(window, 'AXTitle') if window is not None else None
+        self.start, self.last, self.since = contents(text, window), None, 0.0
+
+    def changed(self):
+        if self.start is None:
+            return False
+        now = contents(self.text, self.window)
+        if now is None or now == self.start:
+            self.last = None
+            return False
+        if now != self.last:
+            self.last, self.since = now, monotonic()
+            return False
+        return monotonic() - self.since >= 0.3
+
+
 def verify_action(desktop: object, action: ActionCandidate, before: object, timeout_seconds: float = 3,
-                  *, observations: list | None = None, diagnostics: dict | None = None, cancel_event=None) -> bool:
+                  *, observations: list | None = None, diagnostics: dict | None = None, cancel_event=None,
+                  settled=None) -> bool:
     """Wait for preparation readiness or the exact effect, without replaying dispatch."""
 
     expected_bundle = action.parameters["bundle_identifier"]
@@ -60,7 +115,7 @@ def verify_action(desktop: object, action: ActionCandidate, before: object, time
                     return False
                 expected_value = text
             else:
-                expected_value = expected_insertion(original.value, original.selection, text)
+                expected_value = expected_after(original, text)
             expected_caret = (original.selection[0] + utf16_length(text), 0)
     if action.kind == "PRESS_CONTROL" and any(item.id == action.parameters["element_id"] and item.url
                                               for item in before.workflow_targets):
@@ -118,6 +173,12 @@ def verify_action(desktop: object, action: ActionCandidate, before: object, time
                 details["reason"] = "browser_url_unobserved"
                 if web_url_matches(action.parameters["url"], state.browser_url, search=action.kind == "SEARCH_WEB"):
                     details["reason"] = "browser_url_observed"
+                    return True
+                # Sites redirect; a browser already in front that left its page for the requested site did as asked.
+                if (action.kind == "OPEN_WEBSITE" and before.active and before.active.bundle_id == expected_bundle and before.browser_url
+                        and state.browser_url and state.browser_url != before.browser_url
+                        and site(state.browser_url) == site(action.parameters["url"]) != site(before.browser_url)):
+                    details["reason"] = "site_redirect_observed"
                     return True
             elif action.kind == "PREPARE_SEARCH":
                 if any(item.kind == "query" for item in state.workflow_targets):
@@ -201,6 +262,14 @@ def verify_action(desktop: object, action: ActionCandidate, before: object, time
                 if state.document_url and state.document_url != before.document_url:
                     details["reason"] = "document_changed"
                     return True
+                title = desktop.text.read(desktop.text.read(application, 'AXFocusedWindow'), 'AXTitle')
+                if (state.active.pid == previous.pid and settled is not None and title and title != settled.title
+                        and title.casefold() == previous.label.casefold()):
+                    details["reason"] = "window_named_after_control"  # System Settings can replace its window while loading
+                    return True
+                if same_window and state.active.pid == previous.pid and settled is not None and settled.changed():
+                    details["reason"] = "window_contents_changed"
+                    return True
             elif action.kind in {"SEARCH", "SELECT_ITEM"}:
                 identifier = action.parameters["element_id"]
                 previous = next((item for item in before.workflow_targets if item.id == identifier), None)
@@ -222,7 +291,7 @@ def verify_action(desktop: object, action: ActionCandidate, before: object, time
                     if action.kind == "FOCUS_FIELD":
                         details["reason"] = "editor_focused"
                         return True
-                    exact = message_matches(current, expected_value, desktop.text) if agent else current.value == expected_value
+                    exact = message_matches(current, expected_value, desktop.text) if agent or expected_bundle in AGENTS.values() else current.value == expected_value
                     if exact and current.selection == expected_caret:
                         details["reason"] = "exact_insertion_observed"
                         return True

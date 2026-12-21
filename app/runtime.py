@@ -17,7 +17,7 @@ from .config import ConfigurationError, load_api_key
 from .models import ActionCandidate, JevDecision, Request
 from .desktop import DesktopError, DesktopState
 from .safety import blocked_goal, disposition
-from .verification import verify_action, editor_readiness, note_body, same_created_note
+from .verification import Settled, verify_action, editor_readiness, note_body, same_created_note
 from .semantics import SemanticError, SemanticMenu, PREPARATION_OPERATIONS, TYPING_START, required_workflow_operations
 from .text_input import TextInputError
 from .targeting import local_help, selected_text, clear_numbers, display_numbers
@@ -203,8 +203,9 @@ def goal_report(goal):
 def route(goal, desktop):
     """The one decision about who handles a request, before any scan of the screen.
 
-    blocked: refused. local: answered on this Mac. click: a control named by the user, old loop only (just the
-    labels they named leave the Mac). fast: the old loop, which may hand over. generic: the generic loop.
+    blocked: refused. local: answered on this Mac. click: a control named by the user. fast: an older command. Both go
+    to the old loop, which may hand over; for a click only the labels the user named leave the Mac in either loop.
+    generic: the generic loop.
     """
 
     raw, goal = goal, vocabulary(goal)
@@ -273,11 +274,12 @@ def run_goal(goal: str, desktop: object, **options) -> dict[str, object]:
         chosen = 'fast'
     report = goal_report(goal) if chosen == 'generic' else _run_fast_path(goal, desktop, **options)
     # A hand-over also needs every effect already sent to be verified.
-    handed = report.pop('handoff', False) and chosen == 'fast' and not restricted and all(
+    handed = report.pop('handoff', False) and chosen in {'fast', 'click'} and not restricted and all(
         step['verified'] for step in report['steps'] if step['effect_sent'])
-    report['route'] = 'fast, generic' if handed else chosen
+    report['route'] = f'{chosen}, generic' if handed else chosen
     if chosen != 'generic' and not handed:
         return report
+    hint = report.get('reason') if NUMBER.fullmatch(goal) else None
     started, timing = perf_counter(), _timer(report, 'generic_')
     model, client = options.get('model', 'jev-latest'), options.get('client')
     cancel = options.get('cancel_event')
@@ -293,6 +295,8 @@ def run_goal(goal: str, desktop: object, **options) -> dict[str, object]:
         run_generic(report, vocabulary(goal), desktop, ask=ask,
                     approve=options.get('approve', lambda _: False), cancel_event=options.get('cancel_event'),
                     auto_approve_basic=options.get('auto_approve_basic', False), timing=timing)
+        if hint and report['outcome'] == 'unsupported':
+            report['reason'] = hint  # no control is called 7, so the number meant a badge
     except (DesktopError, JevCallError, ConfigurationError, SemanticError, TextInputError) as error:
         if isinstance(error, TextInputError) and report['steps']:
             report['steps'][-1]['effect_sent'] = error.effect_sent
@@ -712,12 +716,15 @@ def _run_fast_path(
             # Dispatch failure can still mean a partial effect. Never replay it.
             report["effect_sent"] = step["effect_sent"] = True
             report["verified"] = False
+            settled = (Settled(desktop.text, desktop.text.read(desktop.text.application(fresh.active.pid), 'AXFocusedWindow'))
+                       if action.kind == 'PRESS_CONTROL' else None)
             desktop.execute(action)
             if speech_ended_at is not None and "speech_end_to_effect_ms" not in report:
                 report["speech_end_to_effect_ms"] = round((monotonic() - speech_ended_at) * 1_000)
             timing("execution")
             observations, diagnostics = [], {}
-            verified = verify_action(desktop, action, fresh, observations=observations, diagnostics=diagnostics, cancel_event=cancel_event)
+            verified = verify_action(desktop, action, fresh, observations=observations, diagnostics=diagnostics,
+                                     cancel_event=cancel_event, settled=settled)
             step["verification"] = diagnostics
             report["verified"] = step["verified"] = verified
             timing("verification")

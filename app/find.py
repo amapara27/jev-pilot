@@ -26,6 +26,7 @@ FIND = re.compile(r"(?:find|locate)\s+(?:me\s+)?(?:where\s+it\s+says\s+)?(?!out\
 ELSEWHERE = re.compile(rf"\b(?:on|in)\s+(?:{SITE_NAMES})\b|" r"\b(?:on|in)\s+(?:this|the)\s+page\b|\bfinder\b|\b(?:on|in)\s+(?:the\s+)?(?:web|internet)\b|\bonline\b", re.I)
 THEN = re.compile(r"(?:\s*,\s*|\s+)(?:and\s+then|and|then)\s+((?:click|tap|press|open|select|choose|check|type|play|copy|read|scroll|fill|enter)\b.*)$", re.I)
 PRESS_IT = re.compile(r"(?:click|tap|press|open|select|choose)\s+(?:on\s+)?(?:it|that|this)(?:\s+(?:link|button|one))?", re.I)
+LEAD_NOUN = re.compile(r"(?:the\s+)?(?:exact\s+)?(?:words?|phrase|text)\s+(?=\S)", re.I)
 KIND_NOUN = re.compile(r"\s+(?:link|button|tab|field|heading|section|part|paragraph|text|word|words)$", re.I)
 CONNECTORS = {'the', 'a', 'an', 'my', 'our', 'your', 'this', 'that', 'of', 'on', 'for', 'to', 'in', 'and', 'or', 'some', 'any'}
 PRESSABLE = {'AXLink', 'AXButton', 'AXCheckBox', 'AXRadioButton', 'AXPopUpButton', 'AXMenuButton', 'AXTab'}
@@ -465,6 +466,8 @@ class Finder:
         wording = [self.request.phrase]
         if KIND_NOUN.search(self.request.phrase):
             wording.append(KIND_NOUN.sub('', self.request.phrase))  # "the pricing link" is a link that says "Pricing"
+        if LEAD_NOUN.match(self.request.phrase):
+            wording.append(LEAD_NOUN.sub('', self.request.phrase, count=1))  # "the words 365 days" says what to look for after "words"
         pressable = lambda m: any(p.press is not None for p in m.pieces)
         for phrase in wording:
             found = matches(phrase, self.pieces)

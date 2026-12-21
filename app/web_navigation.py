@@ -154,6 +154,19 @@ def browser_url(text, window) -> str | None:
     return next(iter(found)) if len(found) == 1 else None
 
 
+def site(url):
+    """The last two parts of the host: what stays the same when a site rewrites its own addresses."""
+
+    return (urlsplit(url or '').hostname or '').split('.')[-2:]
+
+
+def _slashed(url):
+    """Sites add a final slash to a path ("/project/x" opens "/project/x/"); it is the same page."""
+
+    parts = urlsplit(url)
+    return parts._replace(path=parts.path.rstrip('/') + '/')
+
+
 def web_url_matches(expected: str, observed: str | None, *, search: bool = False) -> bool:
     """Allow extra search tracking parameters while retaining the exact query and site."""
 
@@ -163,7 +176,7 @@ def web_url_matches(expected: str, observed: str | None, *, search: bool = False
     if not expected or not observed:
         return False
     if not search:
-        return expected == observed
+        return expected == observed or _slashed(expected) == _slashed(observed)
     wanted, actual = urlsplit(expected), urlsplit(observed)
     return (wanted.scheme, wanted.netloc, wanted.path, wanted.fragment) == (actual.scheme, actual.netloc, actual.path, actual.fragment) and all(
         parse_qs(actual.query, keep_blank_values=True).get(key) == values

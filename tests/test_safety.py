@@ -11,6 +11,8 @@ from app.semantics import SemanticMenu
 from app.safety import COMMITTING_LABEL, disposition, requires_confirmation
 from app.text_input import TextInputError
 
+BLANK = SimpleNamespace(read=lambda node, name: None, read_many=lambda node, names: [None] * len(names))  # a window with nothing readable in it
+
 
 def key(command, bundle):
     return ActionCandidate('k', 'KEYBOARD_ACTION', {'command': command, 'bundle_identifier': bundle}, '')
@@ -110,7 +112,7 @@ class Safety(unittest.TestCase):
     def test_loop_stops_when_another_app_comes_forward(self):
         views = iter([view('com.apple.TextEdit', element('e0', 'Bold')), view('com.tinyspeck.slackmacgap', pid=2)])
         sent = []
-        desktop = SimpleNamespace(execute=sent.append)
+        desktop = SimpleNamespace(execute=sent.append, text=BLANK)
         decision = Decision(probabilities={})
         with patch.object(generic, 'observe', lambda d: next(views)), \
                 patch.object(generic, 'decide', lambda *a, **k: ('PRESS', 'e0', 'none', {'none': {}}, decision)), \
@@ -126,7 +128,7 @@ class Safety(unittest.TestCase):
     def test_a_renamed_control_is_chosen_and_approved_again_once(self):
         for changes, outcome in ((1, 'completed'), (2, None)):
             labels, asked, tries = iter(['Send all', 'Send one', 'Send two']), [], []
-            desktop = SimpleNamespace()
+            desktop = SimpleNamespace(text=BLANK)
 
             def execute(action):
                 tries.append(action)

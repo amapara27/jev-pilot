@@ -66,6 +66,13 @@ def expected_insertion(value: str, selection: tuple[int, int], text: str) -> str
     return prefix + text + suffix
 
 
+def expected_after(field, text):
+    """What the box must hold after the insertion. Claude and Codex show a final break that is not part of the message."""
+
+    agent = field.bundle_id in AGENTS.values() and field.selection[0] < len(field.value)
+    return expected_insertion(field.value.removesuffix('\n') if agent else field.value, field.selection, text)
+
+
 def unicode_chunks(text: str) -> Iterator[str]:
     """Keep surrogate pairs together in bounded paired keyboard events."""
 
@@ -145,6 +152,14 @@ class NativeText:
 
         error, value = self.ax.AXUIElementCopyAttributeValue(element, name, None)
         return value if error == 0 else None
+
+    def read_many(self, element: object, names: tuple) -> list:
+        """Several attributes in one message to the app; absent or unreadable ones are None."""
+
+        error, values = self.ax.AXUIElementCopyMultipleAttributeValues(element, names, 0, None)
+        if error != 0 or values is None:
+            return [None] * len(names)
+        return [None if 'AXValue' in type(value).__name__ else value for value in values]
 
     def application(self, pid: int):
         """Recover an invalid app handle only through the same system-focused process."""
@@ -445,8 +460,9 @@ class NativeText:
         safari_keyboard = target.bundle_id in CLICK_BROWSERS and target.role in {"AXTextField", "AXTextArea"} and target.keyboard_writable
         controls = [character for character in text if unicodedata.category(character) == "Cc" or character in "\u2028\u2029"]
         # Deliver ordinary ProseMirror input events without replacing the editor's full value.
-        agent_keyboard = (self.scan_composer and not controls and target.keyboard_writable
-                          and empty_message(target, self) and prosemirror(target, self))
+        # It ignores AXSelectedText, empty or with a draft.
+        agent_keyboard = (target.bundle_id in AGENTS.values() and not controls and target.keyboard_writable
+                          and prosemirror(target, self))
         # An empty ProseMirror composer ignores AXSelectedText; its whole value keeps line breaks and posts no key.
         agent_value = (self.scan_composer and bool(controls) and target.role == "AXTextArea"
                        and empty_message(target, self) and prosemirror(target, self) and self.settable(target.element, "AXValue"))

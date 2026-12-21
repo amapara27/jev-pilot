@@ -53,7 +53,10 @@ def numbered_item(desktop, state, number):
     """Reject stale numbers even if another element now occupies the same spot."""
 
     saved = getattr(desktop, 'numbers', None)
-    if not saved or not 1 <= number <= len(saved[3]):
+    if not saved:
+        # Nothing is numbered, so "click 7" can still mean a control called 7.
+        raise SemanticError('Say show numbers first, then use a displayed number.', handoff=True)
+    if not 1 <= number <= len(saved[3]):
         raise SemanticError('Say show numbers first, then use a displayed number.')
     active, page, shown, choices = saved
     old, frame = choices[number - 1]

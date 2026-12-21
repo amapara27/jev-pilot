@@ -14,7 +14,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 import re
 from time import monotonic, sleep
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlencode
 
 from AppKit import NSApplicationActivationPolicyRegular
 from typesafe_sdk import Choice
@@ -28,9 +28,10 @@ from .models import ActionCandidate, JevDecision
 from .interactions import BROWSER_COMMANDS, MENU_LABELS, QUOTES
 from .safety import disposition, requires_confirmation
 from .semantics import extract_payloads
-from .text_input import TERMINALS, TextInputError, expected_insertion, native_true
+from .text_input import TERMINALS, TextInputError, expected_after, native_true
 from .transfer import carry, transfer_request
-from .web_navigation import BROWSER_BUNDLES, CHROMIUM_CLICK_BROWSERS, browser_url, normalize_web_url, search_url
+from .web_navigation import BROWSER_BUNDLES, CHROMIUM_CLICK_BROWSERS, browser_url, normalize_web_url, search_url, site
+from .verification import Settled
 
 MAX_STEPS = 6
 NODE_LIMIT, MENU_LIMIT, SCAN_SECONDS = 4000, 800, 2.0
@@ -170,11 +171,24 @@ def amount(goal):
     return None
 
 
+CALLED = re.compile(r"\b(?:click|tap|press|choose)\s+(?:on\s+)?(?:the\s+)?(.+?)(?:\s+(?:button|key|link|tab|option))?[.!?]*(?=\s*(?:,|\band\b|\bthen\b)|\s*$)", re.I)
+
+
+def called(goal, label):
+    """A click on a control by its whole name, however short: "click 7", "press OK"."""
+
+    match = CALLED.search(_unquoted(goal))
+    if not match:
+        return False
+    name = match[1].strip().casefold()
+    return label.strip().casefold() in {name, str(spoken_number(name, homophones=False))}
+
+
 def designated(goal, element, position=0):
     """Named by a shared word, or by position among the page's result links (0: the request's own ordinal)."""
 
     position = ordinal(goal) if position == 0 else position
-    return named(goal, element.label) or position is not None and element.state.get('position') == position
+    return named(goal, element.label) or called(goal, element.label) or position is not None and element.state.get('position') == position
 
 
 def _private(value):
@@ -404,10 +418,22 @@ def _named_apps(goal, apps, front):
     return whole or candidates
 
 
+def _lead(goal):
+    """The request's leading verb."""
+
+    return words(re.sub(r'^\s*(?:please\s+|can\s+you\s+)?', '', goal).split(' ', 1)[0])
+
+
+def _leads(goal, label):
+    """The control is named by the request's verb (or its synonym): "play" names Play, not Video Viewer."""
+
+    return bool((_lead(goal) | {other for word in _lead(goal) for other in SYNONYMS.get(word, ())}) & words(label))
+
+
 def _rank(goal, elements):
     asked = words(goal)
     position = ordinal(goal)
-    verb = words(re.sub(r'^\s*(?:please\s+|can\s+you\s+)?', '', goal).split(' ', 1)[0])  # the request's leading verb
+    verb = _lead(goal)
     return sorted(elements, key=lambda e: -(len(asked & words(e.label)) * 4 + len(verb & words(e.label)) * 4 + len(asked & words(e.area))
                                             + bool(e.state.get('focused')) + 8 * (position is not None and e.state.get('position') == position)))
 
@@ -699,13 +725,6 @@ def _safe(text, node):
     return text.safe_ancestry(node)
 
 
-def _expected(bundle, field, words):
-    """What the box must hold after the insertion. Claude and Codex show a final break that is not part of the message."""
-
-    value = field.value.removesuffix('\n') if bundle in AGENTS.values() and field.selection[0] < len(field.value) else field.value
-    return expected_insertion(value, field.selection, words)
-
-
 def _type(desktop, element, words):
     """Type through the shared insertion path: secure-field, focus, control-character and exact-value checks apply."""
 
@@ -730,7 +749,7 @@ def _type(desktop, element, words):
         raise TextInputError('The field gave no readable text and caret to check typing against; no text was sent.')
     text.scan_composer = element.bundle in AGENTS.values()
     text.insert(field, words, focused)
-    expected = _expected(element.bundle, field, words)
+    expected = expected_after(field, words)
     deadline = monotonic() + 1
     while text.read(element.element, 'AXValue') not in (expected, expected + '\n'):  # ProseMirror keeps a final break
         if monotonic() >= deadline:
@@ -810,6 +829,18 @@ def _scroll_mark(desktop, view, element):
     return tuple(measure(page, node) for node in element.marks)
 
 
+def _style(text, node):
+    """How the selected words look (font, size, colour), which is all that "make it bigger" changes. Local only."""
+
+    raw = text.read(node, 'AXSelectedTextRange')
+    valid, span = text.ax.AXValueGetValue(raw, text.ax.kAXValueCFRangeType, None) if raw is not None else (False, None)
+    if not valid or not span[1]:
+        return None
+    part = text.ax.AXValueCreate(text.ax.kAXValueCFRangeType, (span[0], min(span[1], 200)))
+    error, value = text.ax.AXUIElementCopyParameterizedAttributeValue(node, 'AXAttributedStringForRange', part, None)
+    return re.sub(r'0x[0-9a-f]+', '', str(value)) if error == 0 else None  # addresses differ on every read
+
+
 def digest(desktop, view, element=None):
     """Local before/after facts; never sent to Jev or saved in reports."""
 
@@ -825,6 +856,8 @@ def digest(desktop, view, element=None):
                      full_screen=text.read(window, 'AXFullScreen'),
                      focused=(text.read(focused, 'AXRole'), text.read(focused, 'AXTitle'), text.read(focused, 'AXDescription'),
                               str(text.read(focused, 'AXValue'))[:200]) if focused is not None else None)
+        if focused is not None and not view['browser']:
+            facts['style'] = _style(text, focused)
         if view['browser'] or view['bundle'] in AGENTS.values():
             facts['url'] = browser_url(text, window) if window is not None else None
     # A key has no target element, so any observed control's own state (value, checked, selected) can show its effect.
@@ -891,8 +924,6 @@ def proof(desktop, view, verb, element, action):
         return opened
     if verb == 'OPEN_SEARCH':
         # Sites rewrite their own result addresses, so the site decides, never the full address.
-        def site(url):
-            return (urlsplit(url or '').hostname or '').split('.')[-2:]
         bundle, start = action.parameters['bundle_identifier'], address() if view['browser'] else None
 
         def landed():
@@ -949,7 +980,7 @@ def proof(desktop, view, verb, element, action):
     return None
 
 
-def changed(desktop, view, element, before, cancel_event=None, check=None, seconds=None):
+def changed(desktop, view, element, before, cancel_event=None, check=None, seconds=None, settled=None):
     """Wait for the step's effect: the exact one when `check` knows it, otherwise any observed change."""
 
     deadline = monotonic() + (seconds or SETTLE_SECONDS)
@@ -961,11 +992,16 @@ def changed(desktop, view, element, before, cancel_event=None, check=None, secon
         exact = check() if check is not None else None
         if exact or exact is None and what:
             return True, what or ['target']
+        if exact is None and settled is not None and settled.changed():
+            return True, ['contents']
+        if monotonic() >= deadline and exact is None and element is not None and element.role == 'AXMenuItem' and after['target'][-1] == before['target'][-1] != 'None':
+            return True, ['already_on']  # ticked before and still ticked: "sort by date" when it is sorted by date
         if monotonic() >= deadline or cancel_event is not None and cancel_event.is_set():
             return False, []
         sleep(0.1)
 
 
+KEYED = re.compile(rf"\bpress\s+(?:the\s+)?(?:{'|'.join(name.replace('_', ' ') for name in KEYS)})\b", re.I)
 CLICKING = re.compile(r"\b(?:click|tap|press|choose)\b", re.I)
 
 
@@ -974,7 +1010,7 @@ def _unquoted(goal):
 
 
 def eligible(goal):
-    """Explicit clicks keep the fast path's privacy rule (only named labels leave the Mac); a position names one too."""
+    """Explicit clicks try the old loop first; only named labels leave the Mac in both. A position names one too."""
 
     return not CLICKING.search(_unquoted(goal)) or ordinal(goal) is not None
 
@@ -1014,6 +1050,23 @@ def _settled(desktop, view, useful=lambda view: frozenset(), results=False):
             return view
         count, keys = latest, fresh
     return view
+
+
+def _late(desktop, goal, view, clicking):
+    """A page can drop a control while it redraws (YouTube's Play, after a skip). Wait briefly for one the request
+    names by its verb, or by name for a click, that was not there."""
+
+    if not view['pages'] or not clicking and not _lead(goal) & set(SYNONYMS):
+        return False
+    old, deadline = {e.key for e in view['elements']}, monotonic() + 1.2
+    while monotonic() < deadline and not _stopping(desktop):
+        sleep(0.2)
+        fresh = observe(desktop)
+        if fresh['pid'] != view['pid']:
+            return False
+        if any(e.web and e.key not in old and (designated(goal, e) if clicking else _leads(goal, e.label)) for e in fresh['elements']):
+            return True
+    return False
 
 
 def _find(report, goal, desktop, request, cancel_event):
@@ -1163,7 +1216,16 @@ def run(report, goal, desktop, *, ask, approve, cancel_event=None, auto_approve_
                             or history and 'TYPE' in e.verbs and e.state.get('focused')]
             elif position is None:
                 elements = [e for e in elements if e.state.get('position') in (None, first)]
+            if clicking and not history and not pointing:
+                elements = [e for e in elements if called(goal, e.label)] or elements  # its exact name beats a shared word
             elements = _rank(goal, elements)[:16] if clicking else elements
+        if clicking and not history and not elements and not pressing and not KEYED.search(goal):
+            if not looked_again and _late(desktop, goal, view, clicking):
+                looked_again = True
+                continue
+            report.update(outcome='unsupported',
+                          reason=f"Nothing in {view['name'] or 'the app in front'} is called that; no effect was sent.")
+            return report
         if not pressing and len(elements if elements is not None else view['elements']) > MAX_CHOICE_OPTIONS - 1:
             elements, area = choose_area(goal, {**view, 'elements': elements or view['elements']}, {'transcription': goal, 'desktop_state': {
                 'active_application': {'name': view['name'], 'bundle_identifier': view['bundle']},
@@ -1177,7 +1239,8 @@ def run(report, goal, desktop, *, ask, approve, cancel_event=None, auto_approve_
         else:
             verb, target, payload, payloads, decision = decide(goal, view, history, verified_steps, ask, apps, elements,
                                                                withheld=done & {'OPEN_SEARCH', 'OPEN_APP'}
-                                                               | ({'KEY'} if history and history[-1]['verb'] != 'TYPE' else set())
+                                                               | ({'KEY'} if history and history[-1]['verb'] != 'TYPE'
+                                                                  or clicking and not history and not KEYED.search(goal) else set())
                                                                | ({'TYPE'} if typed else set()),
                                                                area_confidence=area_confidence)
         typed, area_confidence = False, None
@@ -1191,6 +1254,13 @@ def run(report, goal, desktop, *, ask, approve, cancel_event=None, auto_approve_
         report['decision'] = step['decision']
         if timing:
             timing('jev')
+        chosen = next((e for e in view['elements'] if e.id == target), None)
+        if (not history and not looked_again and not pressing and not clicking and position is None
+                and (verb == 'UNSUPPORTED' or verb == 'PRESS' and chosen and chosen.role != 'AXCheckBox' and not _leads(goal, chosen.label))
+                and _late(desktop, goal, view, clicking)):
+            looked_again = True
+            step['verification'] = {'reason': 'control_appeared', 'changed': []}
+            continue
         if verb == 'UNSUPPORTED' and history:
             verb = 'DONE'  # nothing further to do after verified effects
         if verb == 'DONE':
@@ -1223,6 +1293,7 @@ def run(report, goal, desktop, *, ask, approve, cancel_event=None, auto_approve_
         before_keys = {e.key for e in view['elements']}
         before_focus = {e.key for e in view['elements'] if e.state.get('focused')}
         check = None if verb == 'TYPE' else proof(desktop, view, verb, element, action)
+        settled = Settled(desktop.text, view['window']) if verb == 'PRESS' and check is None and element.role != 'AXLink' else None
         report['effect_sent'] = step['effect_sent'] = True
         report['verified'] = False
         if timing:
@@ -1241,7 +1312,7 @@ def run(report, goal, desktop, *, ask, approve, cancel_event=None, auto_approve_
             timing('execution')
         # Typing already checked the field's exact value; a step with no exact check needs some observed change.
         verified, what = (True, ['typed']) if verb == 'TYPE' else changed(
-            desktop, view, element, before, cancel_event, check, SETTLE_PAGE_SECONDS if verb == 'OPEN_SEARCH' else None)
+            desktop, view, element, before, cancel_event, check, SETTLE_PAGE_SECONDS if verb == 'OPEN_SEARCH' else None, settled)
         exact = verb == 'TYPE' or check is not None
         step.update(verified=verified, verification={
             'reason': ('exact_effect' if exact else 'generic_effect') if verified else 'no_change', 'changed': what})
