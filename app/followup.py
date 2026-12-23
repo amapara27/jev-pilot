@@ -173,9 +173,14 @@ class ControlChange(Change):
         elif self.role == 'AXPopUpButton':
             error = self._choose(str(self.before[0]))
         elif isinstance(self.before[0], (int, float)) and self.role != 'AXCheckBox':
+            start = _value(text, self.node)
             error = ax.AXUIElementSetAttributeValue(self.node, 'AXValue', self.before[0])
-            if error:  # a slider that takes no value moves by its own steps until it reaches the earlier one
-                down = _value(text, self.node) > self.before[0]
+            deadline = monotonic() + 0.6
+            while not error and _value(text, self.node) == start and monotonic() < deadline:
+                sleep(0.1)
+            if error or _value(text, self.node) == start:
+                # A slider that takes no value, or takes it and ignores it (YouTube's seek bar), moves by its own steps.
+                down, error = start > self.before[0], 0
                 for _ in range(60):
                     current = _value(text, self.node)
                     if not isinstance(current, (int, float)) or (current <= self.before[0] if down else current >= self.before[0]):
@@ -183,6 +188,8 @@ class ControlChange(Change):
                     error = ax.AXUIElementPerformAction(self.node, 'AXDecrement' if down else 'AXIncrement')
                     if error:
                         break
+                    sleep(0.15)
+                    self.step = max(getattr(self, 'step', 0), abs(_value(text, self.node) - current))
         elif self.role in {'AXRow', 'AXCell'} and self.before[1] is not None:
             error = ax.AXUIElementSetAttributeValue(self.node, 'AXSelected', bool(self.before[1]))
         else:
@@ -218,6 +225,8 @@ class ControlChange(Change):
         now = self.facts()
         if self.sibling is not None:
             return now != self.after
+        if isinstance(self.before[0], (int, float)) and isinstance(now[0], (int, float)) and self.role != 'AXCheckBox':
+            return abs(now[0] - self.before[0]) <= getattr(self, 'step', 0)  # a step can pass the earlier value
         if self.role == 'AXPopUpButton' or isinstance(self.before[0], (int, float)):
             return now[0] == self.before[0]
         return now == self.before

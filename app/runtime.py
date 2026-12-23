@@ -339,7 +339,8 @@ def run_goal(goal: str, desktop: object, **options) -> dict[str, object]:
     if fixed['outcome'] != 'completed' and not seen and done is not None and memory is not None:
         # The one asked for isn't there, and nothing it tried took effect: put the earlier choice back.
         _recorded(previous, desktop, options)
-        fixed['reason'] = f"{fixed.get('reason') or 'That one is not there.'} The earlier choice was put back."
+        # Say what the user needs to know (no such choice), not how the search for it went.
+        fixed.update(outcome='unsupported', reason="I couldn't find the one you meant here, so the earlier choice was put back.")
     return {**fixed, 'follow': follow}
 
 
