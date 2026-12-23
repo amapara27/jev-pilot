@@ -6,7 +6,7 @@
 
 Control your Mac with spoken commands. Jev Pilot listens through your microphone, transcribes speech locally, asks Jev to choose a grounded action, and checks the result before continuing.
 
-This early macOS command-line release is designed for short, explicit commands. Start listening in Terminal, speak commands in the apps you want to control, and keep talking while the session remains open.
+It works with what's on screen, not a fixed list of apps: say what you want, and Jev picks from the buttons, menus, boxes and fields the front window actually shows. Start listening in Terminal, speak commands in the apps you want to control, and keep talking while the session remains open.
 
 ## What you can do
 
@@ -21,11 +21,15 @@ This early macOS command-line release is designed for short, explicit commands. 
 - Scroll up or down, or jump to the top or bottom of a page.
 - Search in Finder and scroll Finder's file list.
 - Enter full screen or minimize the current window or a named running app.
-- Run multiple commands in one listening session.
+- Press buttons, tick boxes, pick menu items, move sliders and clear fields in most apps by describing them: “pause the video”, “check the remember me box”, “sort by date modified”.
+- Find text on a page and scroll to it, and copy text, links or page addresses from one app into another.
+- Follow up on the last command: “do that again”, “no, the second one”, “the next one”, “undo that”.
+- Ask Claude or Codex something, and place windows side by side.
+- Stop one command midway and keep listening, or run many commands in one session.
 
-### Desktop agents and window layout (0.5.0, unreleased)
+### Desktop agents and window layout
 
-These commands are available in the source checkout. Open the intended chat in Claude or Codex before you start.
+Open the intended chat in Claude or Codex before you start.
 
 | Say | What happens |
 |---|---|
@@ -161,7 +165,9 @@ To stop only the command in progress, say **“stop”**, click **Stop** on the 
 | Select text | “select all” |
 | Edit text by voice | “delete the last word” · “new paragraph” |
 | Click in Safari, Chrome or Helium | “click Downloads” · “click login” |
-| Search a site | “search GitHub for MLX” · “search MDN for fetch” · “find Flask on PyPI” |
+| Search a site | “search GitHub for MLX” · “search Reddit for mechanical keyboards” · “find Flask on PyPI” |
+| Use a control in any app | “pause the video” · “skip ahead ten seconds” · “pick Canada from the country menu” · “make this bold” · “switch to list view” · “turn on do not disturb” |
+| Find on a page | “find the refund policy” · “scroll until you see pricing” · “find the sign up button and click it” |
 | Choose a result | “open the second result” |
 | Fill a field | “type hello in the Email field” |
 | Choose by number | “show numbers” followed by “click 14” or “type hello in 4” · “hide numbers” |
@@ -184,11 +190,11 @@ To stop only the command in progress, say **“stop”**, click **Stop** on the 
 | Stop one command | “stop” · “cancel” |
 | Stop the session | “stop listening” |
 
-Text commands need an editable field; select-all also needs existing text. Typing inserts at the caret or replaces selected text. “Maximize” means enter full screen. Use short, explicit requests and name the app for document workflows. If a command is misheard, wait for its result and speak a fresh instruction; completed actions are not automatically undone.
+Text commands need an editable field; select-all also needs existing text. Typing inserts at the caret or replaces selected text. “Maximize” means enter full screen. Use short, explicit requests and name the app for document workflows. If a command is misheard, wait for its result, then say “undo that” or speak a fresh instruction. Sent messages and committing presses such as Submit can't be undone.
 
 “Delete the last word” removes the word immediately before a collapsed caret, including trailing spaces, while preserving text after it. It requires native text-replacement and selection support. “New paragraph” inserts two line breaks in a writable multiline editor. Replacement needs one exact match in the editor. Sentence selection uses punctuation and line breaks.
 
-Search templates cover Google, YouTube, GitHub, MDN, PyPI, Maps and Amazon. Result numbers count accessible heading links in page order. Pages that use other layouts may return no match.
+Search templates cover Google, YouTube, GitHub, MDN, PyPI, Maps, Amazon, Reddit and Wikipedia. Result numbers count accessible heading links in page order. Pages that use other layouts may return no match.
 
 During a listening session, duplicate matches offer numbers when the Mac can locate them. Say “show numbers” to label up to 99 visible controls, including unnamed buttons. Pick a number within a minute. A changed target or page invalidates the choice. Use the status panel for onscreen badges.
 
@@ -206,6 +212,8 @@ Window switching requires a running app and a readable window title. Conversatio
 2. **Look:** Jev Pilot reads what's on screen through macOS Accessibility, the same interface screen readers use. It sees the open apps, text fields, menus and scrollable areas.
 3. **Decide:** Jev receives your command and a short list of the actions currently possible, then picks one. It can only choose from that list.
 4. **Check and act:** local safety rules can block the action or ask for your approval. Jev Pilot then performs the action and confirms that the app actually changed before taking another step.
+
+Common commands (opening apps, typing, tabs, scrolling, site searches) take a fast path with exact checks. Anything else goes to a general loop that offers Jev every control in the front window and its menu bar, up to six steps per command. Finding text and copying between apps happen on your Mac without asking Jev.
 
 Nothing is retried blindly. If a result can't be confirmed, Jev Pilot stops and tells you. For module-level detail, see [the architecture guide](docs/ARCHITECTURE.md).
 
@@ -231,22 +239,13 @@ For comparison, paid plans for HeyClicky, a subscription desktop assistant, cost
 
 ## Limits and privacy
 
-Menus must expose supported English labels. Web clicks scan up to 2,048 elements within three seconds. An incomplete scan can still prevent a named click. Tab commands (new, close, next, previous and named) are tested in Safari, Chrome and Helium. History, reload and zoom controls are tested in Safari; other browsers vary. Quitting apps, creating Terminal windows, submitting Terminal commands, and choosing a Music playlist are not supported. Secure, read-only, or unreadable text fields cannot be edited.
+Menus must expose supported English labels. Web clicks scan up to 2,048 elements within three seconds. An incomplete scan can still prevent a named click. Tab commands (new, close, next, previous and named) are tested in Safari, Chrome and Helium. History, reload and zoom controls are tested in Safari; other browsers vary. Quitting apps, creating Terminal windows, submitting Terminal commands, and choosing a Music playlist are not supported. Secure, read-only, or unreadable text fields cannot be edited. Apps that draw their own controls without exposing them to Accessibility, such as many games, can't be controlled.
 
 An `unsupported` result means no suitable action was available. An `unverified` result means an action may have happened, but Jev Pilot could not confirm it. Check the app before repeating a command, especially note creation or typing.
 
-Speech transcription runs on your Mac, with the speech model pinned to a fixed version. Each Jev request sends TypeSafe only:
+Speech is transcribed on your Mac, and Jev Pilot takes no screenshots. Each Jev request sends TypeSafe your command text, the apps it could use and the labels of controls in the front window (only word-matching labels for click commands). Found and copied text, link destinations, file paths and clipboard contents stay on your Mac. Session reports saved on your Mac contain transcripts and dictated text.
 
-- the command text (with `--draft`, also a partial transcript during a pause);
-- the apps the command could use: apps you name, running and frontmost apps, installed browsers, and eight apps Jev Pilot has built-in names for when they're installed (Finder, Terminal, VS Code, Safari, Chrome, System Settings, Notes and TextEdit). The rest of your installed apps stay local;
-- labels of controls in the focused window. For click commands, only labels that share a word with what you said, at most 16;
-- tab titles for tab commands, and, for commands that select or open a file, the Finder filenames it can see (only the named file when one matches).
-
-Selected-text commands ask before sharing up to 4,096 characters with Google, Notes, Claude or Codex. Jev Pilot rechecks the selection and uses a placeholder in the Jev request and saved decision. Sending a prompt to an agent requires a separate approval. Google searches can appear in browser history, and destination apps can retain the shared text.
-
-Link destinations, full file paths and clipboard contents stay local during action selection. Session reports contain transcripts and dictated text; review them before sharing.
-
-**Do not speak passwords, API keys, access tokens, or other credentials.** Spoken goals are sent to TypeSafe and saved in local session reports; credential detection and redaction are not provided. Finder candidate filenames may be sent to TypeSafe, but their full file paths stay local unless you include a path in your spoken goal.
+**Do not speak passwords, API keys, access tokens, or other credentials.** Spoken commands are sent to TypeSafe and saved in local session reports, and they are not redacted. See [Privacy](docs/PRIVACY.md) for exactly what is sent, saved and why each permission is needed.
 
 ## Troubleshooting
 
@@ -261,21 +260,11 @@ Link destinations, full file paths and clipboard contents stay local during acti
 
 ## Roadmap
 
-### Next release (0.5.0, unreleased)
-
-The checkout includes desktop agent prompts, window placement, named clicks, forms, site searches, numbered controls, selected-text actions and title switching. It also adds personal pronunciations, spoken approvals, sentence editing and local command suggestions. Real-app and microphone acceptance is still pending.
-
-### Later: multi-step commands
-
-- **Chained requests:** “open Safari, go to GitHub, and open a new tab” as one sentence, with each step checked before the next.
+- **A small local planner model (v1.5):** a model under 7B parameters, trained for this and running on your Mac, to plan longer and unusually worded requests. Jev and the safety checks would still choose and check every step.
 - **Apple Shortcuts:** “run my Morning shortcut”.
+- **Voice-played games:** chess move entry on sites such as Lichess, mental-math drills, and quizzes such as Wordle, by voice.
 
-### Ideas: voice-played games
-
-- **Voice chess:** say “knight to f3” to play on sites with typed move entry, such as Lichess.
-- **Mental-math sprints:** speak answers in Zetamac-style arithmetic drills.
-- **Quiz games:** answer Sporcle or Seterra quizzes, and type Wordle guesses, by voice.
-- **Desktop speedrun:** a timed built-in challenge (“open Notes, write a haiku, then search YouTube for lofi”) that teaches the commands and scores your speed and accuracy.
+See [CHANGELOG.md](CHANGELOG.md) for what each release added.
 
 ## Local development
 
@@ -304,9 +293,13 @@ python -m scripts.matrix text commands      # two categories
 python -m scripts.matrix agents.codex.draft # one real-app case
 python -m scripts.matrix failed             # failed and unfinished cases from the last run
 python -m scripts.matrix                    # everything, including supervised checks
+python -m scripts.matrix --generic-loop generic  # general-loop cases
+python -m scripts.matrix --find find        # find-on-page cases
+python -m scripts.matrix --copy copy        # copy-between-apps cases
+python -m scripts.follow_run .              # follow-up and undo cases
 ```
 
-The categories are `desktop`, `windows`, `commands`, `text`, `finder`, `browser` (Safari, Chrome and Helium), `controls`, `vocabulary`, `safety`, `agents` (Claude and Codex) and `notes`. Use `--list` with any selection. The sanity set samples established features. It does not certify every integration.
+The categories are `desktop`, `windows`, `commands`, `text`, `finder`, `browser` (Safari, Chrome and Helium), `controls`, `vocabulary`, `safety`, `agents` (Claude and Codex) and `notes`. The extra flags add opt-in sets with their own categories (`generic`, `find`, `copy`); case write-ups for Find and copy are in [docs/testing](docs/testing). Use `--list` with any selection. The sanity set samples established features. It does not certify every integration.
 
 Each case starts at the final transcript, observes the Mac, calls live Jev as needed, and checks native effects independently. Local commands and early refusals must stay local. Vocabulary cases teach a name in temporary preferences before using it. No microphone, audio generation or speech model is involved.
 

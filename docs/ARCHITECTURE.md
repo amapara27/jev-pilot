@@ -91,7 +91,17 @@ voice: microphone callback → bounded ordered PCM queue → Nemotron streaming 
 | Module | Responsibility |
 |---|---|
 | `app/cli.py` | Input/options, approval, atomic report output, exit status. |
-| `app/runtime.py` | Bounded preparation/insertion flow, fresh checks, safety, timings, reports. |
+| `app/runtime.py` | `route()` (blocked/local/click/fast/generic), bounded preparation/insertion flow, fresh checks, safety, timings, reports. |
+| `app/generic.py` | The general observe → decide → act → check loop for requests no fast path owns. |
+| `app/followup.py` | Records each command's changes; "do that again", corrections, "the next one" and undo. |
+| `app/find.py` | Finds words in the front window and brings them into view, locally. |
+| `app/transfer.py` | Copies named text, links or addresses into another app, locally. |
+| `app/stop.py` | Per-command stop by button, voice or the user taking over. |
+| `app/agent_control.py` | Claude and Codex prompts kept literal. |
+| `app/window_layout.py` | Window placement against usable display bounds. |
+| `app/targeting.py`, `app/commands.py` | Numbered and named targets; local commands and learned names. |
+| `app/setup.py` | `jvpilot setup`: key, permissions and speech model, safe to rerun. |
+| `app/voice_status.py`, `app/push_to_talk.py` | Status panel and the Right Option hold. |
 | `app/desktop.py` | AppKit observation/activation, app/field menus, final native guard before dispatch. |
 | `app/app_catalog.py` | Installed bundle discovery, metadata validation and familiar spoken aliases. |
 | `app/web_navigation.py` | HTTP URL normalization, search encoding and bounded browser URL observation/matching. |
@@ -109,10 +119,10 @@ voice: microphone callback → bounded ordered PCM queue → Nemotron streaming 
 
 ## Packaging and installed paths
 
-`pyproject.toml` defines distribution `jvpilot` version `0.5.0` with Python >=3.12,
+`pyproject.toml` defines distribution `jvpilot` version `1.0.0` with Python >=3.12,
 the setuptools build backend and console entry point `app.cli:main`. Only the `app`
 package enters the wheel; dependencies come from `requirements.txt` through
-setuptools dynamic metadata. Conda development and `python -m app` remain supported.
+setuptools dynamic metadata. Development uses uv (`uv venv`, `uv pip install -e .`); `python -m app` also works.
 
 `user_data_directory()` resolves `~/Library/Application Support/Jev Pilot` without
 creating it. API-key precedence is environment, source-checkout `.env`, then user
@@ -435,8 +445,7 @@ Read-only native inspection confirmed a writable Note Body Text View beside the
 broad note table. Breadth-first traversal could exhaust its budget in list rows
 before reaching a nested body; deferred collection traversal fixes this case.
 Regression scenarios cover 170-note trees, both pane orders, visible-children
-support or absence, and focus on row/table/window/body. Native Python insertion
-remains unverified on this tool host; native UI inspection alone does not prove it.
+support or absence, and focus on row/table/window/body.
 
 Typing/app confidence below 0.65 and workflow/interaction confidence below 0.82 require approval. `--yes` approves routine confidence prompts, including known document-creation controls. The shared safety.requires_confirmation predicate keeps unfamiliar control presses and interaction targets requiring confirmation interactive in both text and voice modes. --auto-approve-basic applies only to app activation/navigation/search. Neither bypasses blocks or fresh validation. Synthetic text/voice scenarios in .build/yes-workflow-approvals-e2e.json and .build/yes-risky-approvals-e2e.json cover low-confidence creation/typing, unknown/destructive controls, and mandatory cut/close-tab/generic-Enter approvals.
 Sensitive goal wording is blocked before Jev. `--dry-run` still sends bounded
@@ -449,6 +458,8 @@ state to TypeSafe but stops before the first effect, including preparation.
 `scripts/matrix.py` uses the same `spoken_goal` and `run_goal` path as a committed utterance. Each new step receives fresh desktop state and the history of verified actions. The runner records bounded discovery facts, request choices, selected operations and commands, approval decisions and native verification. Local commands, privacy blocks and denied selection sharing must make zero provider calls. Vocabulary cases use the production preferences API with an isolated suite.
 
 `scripts/fixtures.py` owns the test apps and independent evidence such as page events, accessibility reads and exact text and caret checks. Account-backed cases require supervised preparation. Never automatically send to an agent. A missing prerequisite, timeout, unverified effect or interruption cannot yield a green run. `.build/matrix.json` checkpoints the planned IDs and finished rows so `python -m scripts.matrix failed` can retry only outstanding work. `tests/test_matrix.py` checks the full routing catalog and representative offline replays, including failed real-world editor shapes. Those checks provide no native acceptance evidence.
+
+Opt-in sets sit beside the main catalog and use the same runner: `--generic-loop` (`scripts/generic_loop.py`, 43 requests no fast path owns), `--find` (`scripts/find_cases.py`, 39) and `--copy` (`scripts/copy_cases.py`, 43). The Find and copy sets were written blind, by an agent that hadn't seen the implementation, and are described in `docs/testing/`. `scripts/follow_run.py` runs the 50 follow-up and undo cases (`scripts/follow_cases.py`) as command sequences. `scripts/replay.py` replays a recorded run's Jev answers offline, which checks a prompt or safety change in seconds.
 
 Native discovery reports `text_field_checks` (at most 32 records) with roles,
 focus, AXEnabled error/type/Boolean result, and write/focus capabilities; ancestry
@@ -466,8 +477,7 @@ cover unsupported-enabled focused/unfocused Notes/TextEdit fields, the native
 command harness, and read-only/secure/no-write/error rejection. The Notes editor
 was reached directly before rejection; scan_limit_reached=true describes remaining
 list traversal, not the cause of this editor’s absence. The user confirmed
-successful Notes typing after this fix on 2026-10-04. Formal native-harness and
-TextEdit acceptance remain pending; this tool’s Python host remains untrusted.
+successful Notes typing after this fix on 2026-10-04.
 
 ## Continuous speech boundary
 
@@ -520,31 +530,17 @@ suffix with intended app context. Re-observe that context at dequeue. A changed
 committed prefix/boundary stops capture and future effects; sent effects remain.
 Offline E2E proves early dispatch/deduplication, not real ASR prefix latency.
 
-## Remaining roadmap
+## Roadmap
 
-Notes/Finder workflows and opt-in first app clauses are implemented with offline
-artifacts `.build/workflow-e2e.json`, `.build/workflow-failures-e2e.json`, and
-`.build/streaming-command-e2e.json`. Native acceptance on 2026-10-11 still fails
-before effects: this Codex Python host is not AX-trusted. Validate new controls
-from the user's permitted terminal. Terminal submission, richer app controls,
-general planning, broader streaming and measured latency remain future work.
+Planned for v1.5: a small planner model (under 7B parameters, trained for this, running locally) that turns a long or oddly worded request into steps from the loop's own verb list. Jev would still choose each target, and safety checks and native verification would run on every step as they do now.
 
-The user's subsequent voice report also has AX trust false. Routing regressions
-are covered by `.build/workflow-routing-regression.json` (typed/voice, open/focus,
-carried span through creation and one insertion) and
-`.build/workflow-routing-boundaries.json` (no-access preflight, payload drift and
-app-only execution without AX). These artifacts fake native/provider boundaries.
-
-User confirmation (2026-10-04): Notes typing worked after the AXEnabled
-attribute-unsupported compatibility fix. This establishes a successful user-run
-Notes workflow. The formal native-harness result and TextEdit acceptance remain
-pending independent confirmation.
+The sections below record earlier native repairs. Their invariants still hold.
 
 ## 2026-10-12 reported command repairs
 
 Plain named app requests bind one exact installed name/alias. Notes creation, TextEdit new-document creation and Finder search constrain executable operation/target heads to their app while preserving the full installed catalog locally. Explicit observed control-and-type commands stay in their foreground app. SemanticMenu carries the scope through target pruning and validates it independently; Jev still selects each effect. Plain opening of an already-active app can verify STOP with fresh foreground identity. App quitting and Terminal new-window creation have no executor and cannot substitute generic presses or activation. Existing text insertion and web navigation implementations are unchanged.
 
-The user confirmed web/search/typing/copy, standalone Notes creation, TextEdit create/type, Music play and spoken stop. Reported repair artifacts exercise production routing with synthetic native services; live Jev progression is separate from native acceptance. This tool host remains AX-untrusted. Music playlist selection and Helium/other-browser tab support are deferred.
+The user confirmed web/search/typing/copy, standalone Notes creation, TextEdit create/type, Music play and spoken stop. Reported repair artifacts exercise production routing with synthetic native services; live Jev progression is separate from native acceptance. Music playlist selection is not supported.
 
 ## Subsequent native discovery feedback
 
@@ -554,7 +550,7 @@ When a verified created note's focused body lacks readable text/caret, runtime o
 
 The user's maximize preference is full screen. Minimize/fullscreen use readable writable AXMinimized/AXFullScreen on one observed window and verify that original window's resulting state through AXWindows. Named commands may focus a running exact app before the window effect; they cannot target another app's window or launch an unrequested app. Native window attributes are permitted in Terminal/iTerm while keyboard/menu input and submission remain blocked. Ordered explicit window tails follow one verified insertion; quoted command words remain literal.
 
-Reports add bounded value error/type/source, ancestry failure roles, workflow/query discovery and interaction/window capability checks. Document/clipboard text and native handles remain local. Pasteboard text is captured only for explicitly requested paste. Tests write native-*-e2e.json and opt-in live-native-discovery-e2e.json with synthetic native services; tool-host AX trust remains false, so actual application acceptance remains unverified.
+Reports add bounded value error/type/source, ancestry failure roles, workflow/query discovery and interaction/window capability checks. Document/clipboard text and native handles remain local. Pasteboard text is captured only for explicitly requested paste. Tests write native-*-e2e.json and opt-in live-native-discovery-e2e.json with synthetic native services.
 
 NativeText.application is shared by discovery, dispatch guards and verification.
 If a PID-created application's role or focused-window read reports InvalidUIElement,
