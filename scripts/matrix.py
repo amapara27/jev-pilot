@@ -33,6 +33,8 @@ from app.web_navigation import BROWSER_BUNDLES
 
 from .fixtures import (ROOT, SAMPLE, Chromium, Fixtures, Unavailable, answer_panel, front_pid,
                        preserve_clipboard, wait_for)
+from . import copy_cases
+from .find_cases import PAGE_TEXT, find_cases, grade
 from .generic_loop import generic_cases
 from .replay import recording
 from .scenarios import SANITY, Case, catalog, composer
@@ -65,6 +67,7 @@ class RecordingDesktop(MacDesktop):
     drift_error = None
     dispatching = False
     only_pid = None
+    scene = None  # a copy case's own record of the apps it may touch
     effect_at = None  # when the last native effect returned: the user-visible "time to effect"
 
     def snapshot(self):
@@ -114,6 +117,8 @@ class RecordingDesktop(MacDesktop):
         bundle = action.parameters.get('bundle_identifier')
         # Generic steps carry their effect kind in the verb; the same guards apply to them.
         kind = GENERIC_KINDS[action.parameters['verb']] if action.kind == 'GENERIC' else action.kind
+        if self.scene and (reason := copy_cases.forbidden(self.scene, bundle, kind, action.parameters.get('label', ''))):
+            raise DesktopError(reason)
         if bundle in AGENTS.values():
             if (self.case.group != 'agents' and not self.case.id.startswith('generic.agents.')
                     and action.kind not in {'OPEN_APP', 'FOCUS_APP'}):
@@ -130,7 +135,7 @@ class RecordingDesktop(MacDesktop):
         if action.kind == 'OPEN_ITEM' and (self.case.id != 'finder.open_file'
                                            or action.parameters.get('url') != self.expected_file):
             raise DesktopError("Unexpected file open.")
-        if bundle == 'com.apple.Notes' and self.case.group != 'notes' and not self.case.id.startswith('generic.files.'):
+        if bundle == 'com.apple.Notes' and self.case.group != 'notes' and not self.case.id.startswith(('generic.files.', 'copy.')):
             raise DesktopError("Unexpected Notes action.")
         if action.kind in {'SEARCH_WEB', 'OPEN_WEBSITE'}:
             expected = {'safari': 'com.apple.Safari', 'chrome': 'com.google.Chrome', 'helium': 'net.imput.helium'}
@@ -185,6 +190,7 @@ class RecordingClient(decision_module.TypeSafeClient):
         targets = state["semantic_options"]["targets"]
         sent = json.dumps([state, {name: question.criteria for name, question in questions.items()}], default=str)
         cls.problems.update("fixture URL or path sent" for secret in cls.secrets if secret in sent)
+        cls.problems.update("page text sent" for word in PAGE_TEXT + copy_cases.COPIED if word in sent.casefold())
         words = set(re.findall(r"\w{3,}", state['transcription'].casefold()))
         controls = [facts["label"] for facts in targets.values() if facts.get("scope") == "control"]
         cls.labels.update(controls)
@@ -236,6 +242,8 @@ def evaluate(case, row):
              if s['operation'] not in {'FOCUS_FIELD', 'PREPARE_SEARCH'} and '_APP_FOR_' not in s['operation']]
     if row['request_problems']:
         return 'request'
+    if case.route == 'COPY':
+        return copy_cases.grade(case, row)
     if len(calls) == len(steps) and any(
             request['previous'] != [s['operation'] for s in steps[:i] if s['verified']]
             for i, request in enumerate(calls)):
@@ -245,6 +253,8 @@ def evaluate(case, row):
     if policy == 'ask':
         held = len(mandatory) == len(denied) == 1 and outcome == 'rejected' and not sent
         return 'pass' if proof and held else 'approval'
+    if case.route == 'FIND':
+        return grade(case, row)
     if case.route == 'GENERIC':
         # Judged on outcome, approvals and proof; decision-only steps (area, DONE) are expected.
         if denied:
@@ -348,7 +358,7 @@ def run_case(case: Case, fixtures, desktop, *, client=None):
     desktop.case = case
     desktop.expected_file = (fixtures.small / 'jevother.txt').as_uri() if case.id == 'finder.open_file' else None
     desktop.observations, desktop.offered = row['observations'], set()
-    desktop.only_pid, desktop.send_authorized = None, False
+    desktop.only_pid, desktop.send_authorized, desktop.scene = None, False, None
     desktop.drift_at, desktop.drift_hook = case.policy, fixtures.move_fixture_caret
     desktop.drift_applied, desktop.drift_error = False, None
     desktop.numbers, desktop.show_badges = None, None
@@ -356,7 +366,7 @@ def run_case(case: Case, fixtures, desktop, *, client=None):
     secrets = (fixtures.web.base, 'jev-matrix.localhost', str(fixtures.directory), SAMPLE)
     RecordingClient.reset(case.transcript, secrets)
     status, setup_done = None, False
-    stopping = Event()
+    stopping = fixtures.stopping = Event()  # a setup may cancel its own command
     cancelled = []
 
     def approve(action):
@@ -365,6 +375,8 @@ def run_case(case: Case, fixtures, desktop, *, client=None):
         granted = not mandatory
         if case.policy == 'ask':
             granted = False
+        elif case.route == 'COPY':
+            granted = copy_cases.may_approve(case, action)
         elif action.kind == 'SHARE_SELECTION':
             granted = case.id.endswith('.selection') and fixtures.selected_text() == SAMPLE
         elif case.panel and action.kind == 'PRESS_CONTROL':
@@ -397,6 +409,7 @@ def run_case(case: Case, fixtures, desktop, *, client=None):
         row['setup_ms'] = round((monotonic() - started) * 1000)
         if isinstance(baseline, Chromium):
             desktop.only_pid = baseline.pid
+        desktop.scene = baseline if isinstance(baseline, copy_cases.Scene) else None
         if 'show numbers' in (*case.before, case.transcript):
             status = VoiceStatus()
             desktop.show_badges = status.show_badges
@@ -503,6 +516,8 @@ def main(argv=None):
     parser.add_argument('selectors', nargs='*', help='e.g. sanity, commands, browser.chrome, text.type_text or failed')
     parser.add_argument('--list', action='store_true', help='Show inputs and expectations without touching the desktop.')
     parser.add_argument('--generic-loop', action='store_true', help='Add the generic-loop eval cases (generic.*).')
+    parser.add_argument('--find', action='store_true', help='Add the Find acceptance cases (find.*).')
+    parser.add_argument('--copy', action='store_true', help='Add the copy-and-paste acceptance cases (copy.*).')
     parser.add_argument('--report', type=Path, default=ROOT / '.build/matrix.json')
     parser.add_argument('--loop', choices=('auto', 'fast', 'generic'), default='auto',
                         help='A/B: force every request through one loop (fast: no generic hand-off; generic: skip fast paths).')
@@ -511,7 +526,9 @@ def main(argv=None):
                         help='Save each decision for scripts.replay in .build/replay/<report name>.jsonl.')
     args = parser.parse_args(argv)
     try:
-        selected = select(catalog() + (generic_cases() if args.generic_loop else []), args.selectors, args.report)
+        selected = select(catalog() + (generic_cases() if args.generic_loop else [])
+                          + (find_cases() if args.find else [])
+                          + (copy_cases.copy_cases() if args.copy else []), args.selectors, args.report)
     except (ValueError, KeyError, OSError) as error:
         parser.error(str(error))
     if args.list:
@@ -569,7 +586,11 @@ def main(argv=None):
                     _save_report(args.report, report)
                     print(result_line(row), flush=True)
             finally:
-                fixtures.close()
+                try:
+                    if args.copy:
+                        copy_cases.finish(fixtures)
+                finally:
+                    fixtures.close()
         report['complete'] = True
     except KeyboardInterrupt:
         report['error'] = 'Interrupted.'

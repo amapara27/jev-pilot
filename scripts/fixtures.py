@@ -104,6 +104,9 @@ onfocus="setTimeout(() => send('focus'), 50)"></form>""",
 old.replaceWith(old.cloneNode(true)); send('rebuild')">Matrix Rebuild</button>""",
 }
 
+# Complete pages an opt-in case set adds for itself, served exactly as written.
+SITE: dict[str, str] = {}
+
 # Finder rejects `close every … whose`, so close the uniquely named fixture window(s) one at a time, bounded.
 FINDER_CLOSE = """tell application "Finder"
     repeat 5 times
@@ -176,6 +179,8 @@ class Beacons:
                     self.send_header("Location", "/landed")
                     self.end_headers()
                     return
+                elif url.path in SITE:
+                    body = SITE[url.path].encode()
                 else:
                     body = PAGE.format(path=url.path, height=6000 if url.path == "/long" else 1200,
                                        extra=EXTRA.get(url.path, "")).encode()
