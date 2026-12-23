@@ -119,7 +119,7 @@ voice: microphone callback → bounded ordered PCM queue → Nemotron streaming 
 
 ## Packaging and installed paths
 
-`pyproject.toml` defines distribution `jvpilot` version `1.0.0` with Python >=3.12,
+`pyproject.toml` defines distribution `jvpilot` version `0.5.0` with Python >=3.12,
 the setuptools build backend and console entry point `app.cli:main`. Only the `app`
 package enters the wheel; dependencies come from `requirements.txt` through
 setuptools dynamic metadata. Development uses uv (`uv venv`, `uv pip install -e .`); `python -m app` also works.
@@ -532,7 +532,7 @@ Offline E2E proves early dispatch/deduplication, not real ASR prefix latency.
 
 ## Roadmap
 
-Planned for v1.5: a small planner model (under 7B parameters, trained for this, running locally) that turns a long or oddly worded request into steps from the loop's own verb list. Jev would still choose each target, and safety checks and native verification would run on every step as they do now.
+Planned: a small planner model (under 7B parameters, trained for this, running locally) that turns a long or oddly worded request into steps from the loop's own verb list. Jev would still choose each target, and safety checks and native verification would run on every step as they do now.
 
 The sections below record earlier native repairs. Their invariants still hold.
 

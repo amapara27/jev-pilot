@@ -260,7 +260,7 @@ Speech is transcribed on your Mac, and Jev Pilot takes no screenshots. Each Jev 
 
 ## Roadmap
 
-- **A small local planner model (v1.5):** a model under 7B parameters, trained for this and running on your Mac, to plan longer and unusually worded requests. Jev and the safety checks would still choose and check every step.
+- **A small local planner model:** a model under 7B parameters, trained for this and running on your Mac, to plan longer and unusually worded requests. Jev and the safety checks would still choose and check every step.
 - **Apple Shortcuts:** “run my Morning shortcut”.
 - **Voice-played games:** chess move entry on sites such as Lichess, mental-math drills, and quizzes such as Wordle, by voice.
 

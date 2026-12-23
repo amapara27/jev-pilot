@@ -9,7 +9,7 @@ from threading import Lock
 from time import perf_counter_ns
 from typing import Any, Protocol, cast
 
-from typesafe_sdk import Choice, RetryPolicy, TypeSafeClient, TypeSafeError
+from typesafe_sdk import Choice, RetryPolicy, TypeSafeAPIConnectionError, TypeSafeClient, TypeSafeError
 
 from .config import api_key_locations
 from .models import JevDecision, JSONValue
@@ -166,6 +166,8 @@ def _provider_error(error: TypeSafeError) -> JevCallError:
     if isinstance(detail, Mapping) and detail.get("error_type") == "max_tokens_exceeded":
         details.append("request exceeds Jev's context token limit")
     message = "TypeSafe request failed (" + ", ".join(details) + ")."
+    if isinstance(error, TypeSafeAPIConnectionError):
+        message += " Couldn't reach TypeSafe: check your internet connection and try again."
     if status in {401, 403}:
         location = next(iter(api_key_locations()), None)
         message += f" TypeSafe rejected the key{f' from {location}' if location else ''}. Run `jvpilot setup` to fix it."

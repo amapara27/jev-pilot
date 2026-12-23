@@ -20,7 +20,7 @@ from .safety import blocked_goal, disposition
 from . import followup
 from .verification import Settled, verify_action, editor_readiness, note_body, same_created_note
 from .semantics import SemanticError, SemanticMenu, PREPARATION_OPERATIONS, TYPING_START, required_workflow_operations
-from .text_input import TextInputError
+from .text_input import NO_ACCESS, TextInputError
 from .targeting import local_help, selected_text, clear_numbers, display_numbers
 from .transfer import transfer_request
 from .web_navigation import SITE_NAMES, WEB_OPERATIONS, search_url
@@ -703,12 +703,7 @@ def _run_fast_path(
             timing("observation")
             if required - WEB_OPERATIONS and not before.ax_trusted:
                 report["outcome"] = "failed"
-                report["reason"] = (
-                    "Typing and Notes/Finder workflows require macOS Accessibility permission for this Python host. "
-                    "Run python -m app --request-accessibility from the same terminal, enable the identified host "
-                    "in System Settings > Privacy & Security > Accessibility, and restart it if needed. "
-                    "No Jev request or desktop effect was sent."
-                )
+                report["reason"] = NO_ACCESS + " Nothing was sent."
                 return report
             if not using_draft:
                 # Prior verified operations help Jev advance through preparation.

@@ -202,6 +202,19 @@ class Safety(unittest.TestCase):
             action = build_action(goal, 'PRESS', 'e0', None, view('com.apple.Safari', link), None, {})
             self.assertEqual(generic.judge(goal, link, action, 0.6), expected)
 
+class Errors(unittest.TestCase):
+    def test_no_network_says_so(self):
+        from typesafe_sdk import TypeSafeAPIConnectionError, TypeSafeAPITimeoutError
+        from app.decision import _provider_error
+        for error in (TypeSafeAPIConnectionError(), TypeSafeAPITimeoutError(5)):
+            self.assertIn('check your internet connection', str(_provider_error(error)))
+
+    def test_no_accessibility_names_setup(self):
+        desktop = SimpleNamespace(frontmost=lambda: SimpleNamespace(processIdentifier=lambda: 1, bundleIdentifier=lambda: 'x'),
+                                  text=SimpleNamespace(ax=SimpleNamespace(AXIsProcessTrusted=lambda: False)))
+        with self.assertRaisesRegex(TextInputError, 'jvpilot setup'):
+            generic.observe(desktop)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -29,7 +29,7 @@ from .models import ActionCandidate, JevDecision
 from .interactions import BROWSER_COMMANDS, MENU_LABELS, QUOTES
 from .safety import COMMITTING_LABEL, disposition, requires_confirmation
 from .semantics import extract_payloads
-from .text_input import TERMINALS, TextInputError, expected_after, native_true
+from .text_input import NO_ACCESS, TERMINALS, TextInputError, expected_after, native_true
 from .transfer import carry, transfer_request
 from .web_navigation import BROWSER_BUNDLES, CHROMIUM_CLICK_BROWSERS, browser_url, normalize_web_url, search_url, site
 from .verification import Settled
@@ -216,6 +216,8 @@ def observe(desktop):
         raise TextInputError('No frontmost application is available.')
     pid, bundle = int(front.processIdentifier()), str(front.bundleIdentifier() or '')
     text, ax = desktop.text, desktop.text.ax
+    if not ax.AXIsProcessTrusted():
+        raise TextInputError(NO_ACCESS)
     application = text.application(pid)
     if bundle in CHROMIUM_CLICK_BROWSERS:
         desktop.enable_chromium_actions(application, pid)

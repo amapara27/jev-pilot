@@ -31,6 +31,10 @@ def native_true(value: object) -> bool:
     return isinstance(value, (bool, int)) and value == 1
 
 
+NO_ACCESS = ("This needs macOS Accessibility permission for the app you started Jev Pilot from. "
+             "Run `jvpilot setup` to turn it on, then restart that app.")
+
+
 class TextInputError(RuntimeError):
     """Display a local typing failure without exposing document contents."""
 

@@ -1,8 +1,8 @@
 # Changelog
 
-## 1.0.0
+## 0.5.0
 
-Jev Pilot can now work with almost anything on screen, not just a fixed list of commands. Version 0.5.0 was never released, so its changes are included here.
+Jev Pilot can now work with almost anything on screen, not just a fixed list of commands.
 
 ### Any app, not just a list of commands
 - **General loop:** a request no built-in command covers ("pause the video", "check the remember me box", "pick Canada from the country menu", "sort by date modified", "turn on do not disturb") goes to a loop. The loop offers Jev every control in the front window and its menu bar, acts, and checks that something really changed, for up to six steps. Common commands keep their faster paths with exact checks.
