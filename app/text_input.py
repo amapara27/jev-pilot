@@ -454,6 +454,8 @@ class NativeText:
 
         if not target.can_type or not text:
             raise TextInputError("The focused field has no readable text/caret baseline.")
+        from .followup import text_change
+        text_change(self, target.element, target.pid, target.selection, text)  # what undo would put back
         if len(expected_insertion(target.value, target.selection, text)) > MAX_VALUE_CHARACTERS:
             raise TextInputError("The insertion exceeds the local document verification limit.")
         # Safari and Chromium can acknowledge AXSelectedText on a web text box without inserting text.

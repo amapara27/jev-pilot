@@ -19,6 +19,7 @@ from urllib.parse import urlencode
 from AppKit import NSApplicationActivationPolicyRegular
 from typesafe_sdk import Choice
 
+from . import followup
 from .agent_control import AGENTS
 from .app_catalog import APP_ALIASES
 from .commands import ORDINALS, ordinal, spoken_number
@@ -26,7 +27,7 @@ from .find import Finder, ambiguous, find_request
 from .decision import MAX_CHOICE_OPTIONS, JevCallError, _validate_answer
 from .models import ActionCandidate, JevDecision
 from .interactions import BROWSER_COMMANDS, MENU_LABELS, QUOTES
-from .safety import disposition, requires_confirmation
+from .safety import COMMITTING_LABEL, disposition, requires_confirmation
 from .semantics import extract_payloads
 from .text_input import TERMINALS, TextInputError, expected_after, native_true
 from .transfer import carry, transfer_request
@@ -476,12 +477,13 @@ def _decision(semantic, probabilities, confidences, response, latency, action=No
                        getattr(usage, 'input_tokens', None), getattr(usage, 'output_tokens', None), latency)
 
 
-def decide(goal, view, history, verified_steps, ask, apps, elements=None, withheld=frozenset(), area_confidence=None):
+def decide(goal, view, history, verified_steps, ask, apps, elements=None, withheld=frozenset(), area_confidence=None,
+           dictating=False):
     """One request: verb, a target head per verb, and the payload span."""
 
     elements = elements if elements is not None else view['elements']
     elements = _rank(goal, elements)[:MAX_CHOICE_OPTIONS - 1]
-    payloads = spans(goal)
+    payloads = extract_payloads(goal) if dictating else spans(goal)  # dictation offers only the words after the verb
     targets = {e.id: e.facts() for e in elements}
     targets.update({f'key_{name}': {'scope': 'key', 'label': name.replace('_', ' ')} for name in KEYS})
     targets.update({f'site_{name}': {'scope': 'site', 'label': name} for name in SITES})
@@ -653,6 +655,8 @@ def execute(desktop, action):
     if front is None or int(front.processIdentifier()) != desktop.generic_view['pid']:
         raise TextInputError('The front app changed before the action; no effect was sent.')
     if verb == 'KEY':
+        if parameters['command'] == 'enter' and desktop.generic_view['bundle'] in AGENTS.values():
+            followup.lasting(text, "A sent message can't be taken back")
         text.key(desktop.generic_view['pid'], KEYS[parameters['command']])()
         return
     element = next(e for e in desktop.generic_view['elements'] if e.id == parameters['element_id'])
@@ -669,13 +673,27 @@ def execute(desktop, action):
     if element.area != 'menu bar' and element.window is not None and not (
             front_window is not None and text.equal(front_window, element.window)):
         raise TextInputError('Another window or sheet came in front of the chosen element; no effect was sent.')
+    pid = desktop.generic_view['pid']
     if verb in {'SCROLL_UP', 'SCROLL_DOWN'}:
+        bar = _bar(text, element)
+        if bar is not None:
+            followup.record(text, followup.ScrollChange(text, bar, pid, text.read(bar, 'AXValue')))
         if not _scroll_bar(text, element, -1 if verb == 'SCROLL_UP' else 1):
+            followup.record(text, followup.WheelChange(desktop, element, pid, 1 if verb == 'SCROLL_UP' else -1))
             _wheel(desktop, element, 1 if verb == 'SCROLL_UP' else -1)
         return
     if verb == 'TYPE':
         _type(desktop, element, parameters['text'])
         return
+    command = _command(element) if desktop.generic_view['browser'] else None
+    if command in followup.INVERSE:
+        followup.record(text, followup.KeyChange(text, pid, command))
+    elif verb == 'CLEAR':
+        followup.text_change(text, element.element, pid)
+    else:
+        if COMMITTING_LABEL.search(element.label):
+            followup.lasting(text, f"Pressing {element.label!r} can't be taken back")
+        followup.control_change(text, element.element, pid, element.role)
     if verb == 'PRESS':
         if element.web:
             # WebKit ignores a press on a control scrolled out of view.
@@ -755,6 +773,14 @@ def _type(desktop, element, words):
         if monotonic() >= deadline:
             raise TextInputError('The typed text was not observed in the field; it was not retried.', effect_sent=True)
         sleep(0.05)
+
+
+def _bar(text, element):
+    """The area's own vertical scroll bar, if it has one that can be set."""
+
+    area = element.element if text.read(element.element, 'AXRole') == 'AXScrollArea' else text.read(element.element, 'AXParent')
+    bar = text.read(area, 'AXVerticalScrollBar') if area is not None else None
+    return bar if bar is not None and isinstance(text.read(bar, 'AXValue'), float) and text.settable(bar, 'AXValue') else None
 
 
 def _scroll_bar(text, element, direction):
@@ -838,7 +864,15 @@ def _style(text, node):
         return None
     part = text.ax.AXValueCreate(text.ax.kAXValueCFRangeType, (span[0], min(span[1], 200)))
     error, value = text.ax.AXUIElementCopyParameterizedAttributeValue(node, 'AXAttributedStringForRange', part, None)
-    return re.sub(r'0x[0-9a-f]+', '', str(value)) if error == 0 else None  # addresses differ on every read
+    if error != 0 or value is None:
+        return None
+    runs = []  # the spell checker marks words a moment later; that is not how the words look
+    for index in range(value.length()):
+        attributes = value.attributesAtIndex_effectiveRange_(index, None)[0]
+        look = re.sub(r'0x[0-9a-f]+', '', str({k: attributes[k] for k in attributes if 'Misspelled' not in k}))  # addresses differ
+        if not runs or runs[-1] != look:
+            runs.append(look)
+    return '\n'.join(runs)
 
 
 def digest(desktop, view, element=None):
@@ -1005,8 +1039,23 @@ KEYED = re.compile(rf"\bpress\s+(?:the\s+)?(?:{'|'.join(name.replace('_', ' ') f
 CLICKING = re.compile(r"\b(?:click|tap|press|choose)\b", re.I)
 
 
+DICTATED = re.compile(r"\b(?:type|write|dictate|insert)\s+\S.*?(?=\s+(?:in|into)\s+(?:the|this|my|a)\b|\s*[,.]?\s+(?:and|then)\b|$)", re.I)
+
+
+ON = re.compile(r"\b(?:check|tick|turn\s+on|switch\s+on|enable)\b", re.I)
+OFF = re.compile(r"\b(?:uncheck|untick|turn\s+off|switch\s+off|disable)\b", re.I)
+
+
+def _wanted(goal):
+    """True for "check it", False for "uncheck it", None when the words don't say which way."""
+
+    words = _unquoted(goal)
+    return False if OFF.search(words) else True if ON.search(words) else None
+
+
 def _unquoted(goal):
-    return re.sub(QUOTES, ' ', goal)  # dictated text never names a control
+    # Dictated text never names a control: "type undo that" must not press Undo.
+    return DICTATED.sub(lambda m: m[0].split(None, 1)[0] + ' ', re.sub(QUOTES, ' ', goal))
 
 
 def eligible(goal):
@@ -1219,6 +1268,14 @@ def run(report, goal, desktop, *, ask, approve, cancel_event=None, auto_approve_
             if clicking and not history and not pointing:
                 elements = [e for e in elements if called(goal, e.label)] or elements  # its exact name beats a shared word
             elements = _rank(goal, elements)[:16] if clicking else elements
+        dictating = not history and not clicking and not pressing and re.fullmatch(
+            r"\s*(?:type|write|dictate|insert)\s*(?:(?:in|into)\s+.*)?[.!?]*\s*", _unquoted(goal), re.I)
+        if dictating:
+            # "type undo that" asks only for typing: the boxes it could go in, never a control its words happen to name.
+            elements = [e for e in (view['elements'] if elements is None else elements) if 'TYPE' in e.verbs]
+            if not elements:
+                report.update(outcome='unsupported', reason='No text box here can take that; nothing was typed.')
+                return report
         if clicking and not history and not elements and not pressing and not KEYED.search(goal):
             if not looked_again and _late(desktop, goal, view, clicking):
                 looked_again = True
@@ -1233,16 +1290,23 @@ def run(report, goal, desktop, *, ask, approve, cancel_event=None, auto_approve_
             report['steps'].append({'index': len(report['steps']) + 1, 'decision': area.to_dict(),
                                     'effect_sent': False, 'verified': False, 'generic': True})
             area_confidence = area.confidence
+        focused = [e for e in elements or () if e.state.get('focused')] if dictating else []
+        spoken = [key for key in extract_payloads(goal) if key != 'none'] if dictating else []
         if pressing:
             verb, target, payload, payloads = 'PRESS', element.id, 'none', {'none': {}}
             decision = _local_decision(verb, target, element.label)
+        elif len(focused) == 1 and len(spoken) == 1 and not re.search(r"\b(?:in|into)\s", _unquoted(goal), re.I):
+            # "type X" with the cursor in a box has one meaning: type there, without asking Jev (the words stay here).
+            verb, target, payload, payloads = 'TYPE', focused[0].id, spoken[0], extract_payloads(goal)
+            decision = _local_decision(verb, target, focused[0].label)
         else:
             verb, target, payload, payloads, decision = decide(goal, view, history, verified_steps, ask, apps, elements,
                                                                withheld=done & {'OPEN_SEARCH', 'OPEN_APP'}
                                                                | ({'KEY'} if history and history[-1]['verb'] != 'TYPE'
-                                                                  or clicking and not history and not KEYED.search(goal) else set())
+                                                                  or clicking and not history and not KEYED.search(goal)
+                                                                  or dictating else set())
                                                                | ({'TYPE'} if typed else set()),
-                                                               area_confidence=area_confidence)
+                                                               area_confidence=area_confidence, dictating=bool(dictating))
         typed, area_confidence = False, None
         if decision is None:
             report.update(outcome='completed', verified=True, completion_scope='generic_effects',
@@ -1275,6 +1339,12 @@ def run(report, goal, desktop, *, ask, approve, cancel_event=None, auto_approve_
         decision = replace(decision, selected_candidate=action)
         step['decision'] = report['decision'] = decision.to_dict()
         element = next((e for e in view['elements'] if e.id == target), None)
+        wanted = _wanted(goal) if verb == 'PRESS' and element is not None else None
+        if wanted is not None and element.state.get('checked') is wanted:
+            # A press flips a checkbox, so "check it" on a ticked box would untick it.
+            report.update(outcome='completed', verified=True, completion_scope='generic_effects',
+                          reason=f"{element.label!r} is already {'on' if wanted else 'off'}; nothing was changed.")
+            return report
         verdict = judge(goal, element, action, decision.confidence, auto_approve_basic=auto_approve_basic)
         if pressing and unclear and verdict == 'allow':
             verdict = 'confirm'  # the words match more than one control
@@ -1319,7 +1389,8 @@ def run(report, goal, desktop, *, ask, approve, cancel_event=None, auto_approve_
         report['verified'] = verified
         if timing:
             timing('verify')
-        if 'pid' in what and not (verb in {'OPEN_APP', 'OPEN_SEARCH', 'NEW_TAB'} or element is not None and element.role == 'AXLink'):
+        if 'pid' in what and verb not in {'OPEN_APP', 'OPEN_SEARCH', 'NEW_TAB'}:
+            # A link opens in its own browser; any other app coming forward is not this step's effect.
             # Another app came forward on its own (or the user switched); its change is not this step's effect.
             step.update(verified=False, verification={'reason': 'front_app_changed', 'changed': what})
             report.update(verified=False, outcome='incomplete', reason='The front app changed; no further effect was sent.')

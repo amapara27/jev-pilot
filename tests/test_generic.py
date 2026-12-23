@@ -19,6 +19,14 @@ def answer(choice, criteria, confidence=0.95):
                            probabilities={key: float(key == choice) for key in criteria})
 
 
+
+class Wanted(unittest.TestCase):
+    def test_which_way_a_checkbox_should_end(self):
+        from app.generic import _wanted
+        for goal, way in (('check the remember me box', True), ('uncheck it', False), ('turn off wifi', False),
+                          ('click Remember me', None), ('type "check this"', None)):
+            self.assertIs(_wanted(goal), way, goal)
+
 class Client:
     """Answers with fixed choices and records what would leave the Mac."""
 

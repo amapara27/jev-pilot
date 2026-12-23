@@ -479,6 +479,8 @@ class Carrier:
             used['count'] = board.changeCount()
             if self.front()[0] != view['pid']:
                 raise TextInputError('Another app came to the front; nothing was pasted.')
+            from .followup import text_change
+            text_change(self.text, node, view['pid'])
             self.text.key(view['pid'], KEY_V, Quartz.kCGEventFlagMaskCommand)()
             deadline = monotonic() + 2
             while self.text.read(node, 'AXValue') not in (expected, expected + '\n'):

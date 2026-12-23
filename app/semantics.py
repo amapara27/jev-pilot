@@ -72,6 +72,12 @@ class SemanticMenu:
     ) -> tuple[dict[str, JSONValue], ActionCandidate | None]:
         """Check compatibility before materializing one grounded native effect."""
 
+        if operation == 'TYPE_TEXT' and payload_id == 'none':
+            # Typing always carries text: with one span on offer, "type undo that" types it even if Jev read the words as a command.
+            commands = [position for position, _ in command_actions(self.goal, with_positions=True)]
+            offered = [key for key, facts in self.payloads.items() if key != 'none'
+                       and not any(facts['start'] < position < facts['end'] for position in commands)]
+            payload_id = offered[0] if len(offered) == 1 else payload_id
         target, payload = self.targets[target_id], self.payloads[payload_id]
         if self.intent:
             if operation not in self.intent['operations']:

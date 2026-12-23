@@ -383,6 +383,11 @@ class NativeWorkflows:
         ax = self.text.ax
         if not guard():
             raise TextInputError('The foreground app changed before the workflow; no effect was sent.')
+        from .followup import control_change, text_change
+        if action.kind == 'SEARCH':
+            text_change(self.text, target.element, target.pid)
+        elif action.kind in {'PRESS_CONTROL', 'SELECT_ITEM'} and target.role != 'AXWindow':
+            control_change(self.text, target.element, target.pid, target.role)
         if target.role == 'AXWindow':
             error = ax.AXUIElementPerformAction(target.element, 'AXRaise')
         elif action.kind == "SEARCH":

@@ -352,6 +352,7 @@ def run_case(case: Case, fixtures, desktop, *, client=None):
     desktop.drift_at, desktop.drift_hook = case.policy, fixtures.move_fixture_caret
     desktop.drift_applied, desktop.drift_error = False, None
     desktop.numbers, desktop.show_badges = None, None
+    desktop.memory, desktop.last_command = [], None  # each case is its own session: no follow-up reaches an earlier case
     secrets = (fixtures.web.base, 'jev-matrix.localhost', str(fixtures.directory), SAMPLE)
     RecordingClient.reset(case.transcript, secrets)
     status, setup_done = None, False

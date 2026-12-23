@@ -96,6 +96,8 @@ jvpilot --request-accessibility
 
 Enable the identified host under **System Settings → Privacy & Security → Accessibility**. Restart that host if needed, then rerun the command until it reports `accessibility_trusted: true`. Opening or switching apps alone does not require Accessibility; most other controls do.
 
+The first Finder command asks once to let the host **control Finder** (Automation). Jev Pilot only asks Finder which folder its front window shows, so undo can rename a file back or remove a new empty folder. If you decline, Finder commands still work but can't be undone.
+
 ## Start and stop listening
 
 In Terminal, start a session with:
@@ -170,7 +172,8 @@ To stop only the command in progress, say **“stop”**, click **Stop** on the 
 | Get local suggestions | “what can I say here?” |
 | Edit with the clipboard | “copy” · “cut” · “paste” |
 | Copy between apps | “copy this and paste it in TextEdit” · “copy the refund policy paragraph into my note” · “copy the link to the first result” |
-| Undo or redo | “undo” · “redo” |
+| Undo or redo | “undo” · “redo” (the single word works in the app in front until Jev Pilot has done something to undo) |
+| Follow up | “do that again” · “no, the second one” · “no, I meant Pricing” · “the next one” · “undo that” · “take that back” |
 | Browser tabs | “open a new tab” · “go to the next tab” · “go to the previous tab” · “switch to the GitHub tab” · “close this tab” |
 | Browser history | “go back” · “go forward” · “reload the page” |
 | Zoom a page | “zoom in” · “zoom out” · “reset zoom” |

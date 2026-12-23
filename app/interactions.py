@@ -533,6 +533,9 @@ class NativeInteractions:
     def execute(self, target, guard):
         """Dispatch one selection/menu command or paired key/wheel event, without retries."""
 
+        from .followup import interaction
+        interaction(self.text, target)  # what undo would put back
+
         if target.destination:
             ax = self.text.ax
             sent = False

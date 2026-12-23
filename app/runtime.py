@@ -11,12 +11,13 @@ from time import perf_counter, monotonic, sleep
 from typing import Callable
 
 from .decision import JevCallError, request_choices, select_action
-from .commands import FIELD, TITLE, NUMBER, RESULT, SELECT_FILE, LOCAL, LEARN, SELECTIONS, spoken_number, text_edit, title_request, vocabulary
+from .commands import FIELD, TITLE, NUMBER, RESULT, SELECT_FILE, LOCAL, LEARN, SELECTIONS, spoken_number, text_edit, title_request, vocabulary, ordinal
 from .agent_control import agent_prompt
 from .config import ConfigurationError, load_api_key
 from .models import ActionCandidate, JevDecision, Request
 from .desktop import DesktopError, DesktopState
 from .safety import blocked_goal, disposition
+from . import followup
 from .verification import Settled, verify_action, editor_readiness, note_body, same_created_note
 from .semantics import SemanticError, SemanticMenu, PREPARATION_OPERATIONS, TYPING_START, required_workflow_operations
 from .text_input import TextInputError
@@ -263,6 +264,148 @@ def _pump(future, cancelled, idle, idle_end):
 
 
 def run_goal(goal: str, desktop: object, **options) -> dict[str, object]:
+    """One spoken command: a follow-up on the last one ("do that again", "no, the second one", "undo that"), or a new one,
+    recorded so it can be followed up."""
+
+    follow = None if options.get('dry_run') or options.get('allowed_operations') is not None else followup.kind(goal)
+    memory = getattr(desktop, 'memory', None)
+    if memory is None:
+        memory = desktop.memory = []
+    last = getattr(desktop, 'last_command', None)  # (goal, report): the last command carried out, even with no effect
+    if follow == 'undo_word' and not memory:
+        follow = None  # the single word keeps pressing Undo in the app in front
+    if follow is None:
+        return _recorded(goal, desktop, options)
+    report = goal_report(goal)
+    report.update(route='follow', follow=follow)
+    if follow in {'undo', 'undo_word'}:
+        if not memory:
+            report.update(outcome='unsupported', reason='There is nothing of mine to undo.')
+            return report
+        outcome, reason, sent = followup.undo(desktop, memory[-1], options.get('cancel_event'))
+        report.update(outcome=outcome, reason=reason, effect_sent=sent, verified=outcome == 'completed')
+        if outcome == 'completed':
+            done = memory.pop()
+            desktop.last_command = (done.goal, done.report)  # "do that again" now does the undone command again
+        return report
+    if last is None:
+        report.update(outcome='unsupported', reason='There is no earlier command to follow up.')
+        return report
+    previous, before = last
+    done = memory[-1] if memory and memory[-1].report is before else None
+    words = followup.typed(done)
+    if follow == 'again':
+        if words:  # typing again needs no Jev request, so the words never leave the Mac again
+            return {**_recorded(previous, desktop, options, local=lambda: followup.type_here(desktop, words)), 'follow': 'again', 'goal': goal}
+        return {**_recorded(previous, desktop, options), 'follow': 'again', 'goal': goal}  # the report keeps what was said
+    if follow == 'correct' and words:
+        match = followup.CORRECT.fullmatch(goal.strip())
+        instead = (match['what'] or match['meant']).strip().strip('"“”')
+        if not ordinal(instead):
+            outcome, reason, sent = followup.undo(desktop, done, options.get('cancel_event'))
+            if outcome != 'completed':
+                report.update(outcome=outcome, reason=f'The earlier text could not be undone: {reason}', effect_sent=sent)
+                return report
+            memory.pop()
+            return {**_recorded(goal, desktop, options, local=lambda: followup.type_here(desktop, instead)), 'follow': follow}
+    position = None
+    if follow in {'next', 'previous'}:
+        _, picked, _ = followup.chosen(before)
+        picked = picked or ordinal(previous)
+        position = picked and picked + (1 if follow == 'next' else -1)
+        if not position:
+            report.update(outcome='unsupported', reason='There is no other one next to it to open.')
+            return report
+    target, number = followup.corrected(goal if follow == 'correct' else 'no, x', previous, before, position)
+    tabbed = done is not None and any(isinstance(c, followup.TabChange) and c.after > c.before for c in done.scene)
+    if target is None and number != 'last':
+        report.update(outcome='unsupported', reason="I couldn't tell which one you meant instead; say its name.")
+        return report
+    if done is not None and not (follow in {'next', 'previous'} and tabbed):
+        outcome, reason, sent = followup.undo(desktop, done, options.get('cancel_event'))
+        if outcome != 'completed':
+            report.update(outcome=outcome, reason=f'The earlier choice could not be undone: {reason}', effect_sent=sent)
+            return report
+        memory.pop()
+    if number == 'last':
+        from .generic import observe
+        positions = [e.state['position'] for e in observe(desktop)['elements'] if 'position' in e.state]
+        target = positions and followup.corrected(goal, previous, before, max(positions))[0]
+        if not target:
+            target = None
+    fixed = _recorded(target, desktop, options) if target else {**report, 'outcome': 'unsupported',
+                                                                'reason': "I couldn't find the one you meant."}
+    seen = fixed.get('verified') or any(step.get('verified') for step in fixed.get('steps', ()))
+    if fixed['outcome'] != 'completed' and not seen and done is not None and memory is not None:
+        # The one asked for isn't there, and nothing it tried took effect: put the earlier choice back.
+        _recorded(previous, desktop, options)
+        fixed['reason'] = f"{fixed.get('reason') or 'That one is not there.'} The earlier choice was put back."
+    return {**fixed, 'follow': follow}
+
+
+def _typed(goal, run):
+    """A report for typing done here, without a Jev request."""
+
+    report = goal_report(goal)
+    report.update(route='follow', effect_sent=True)
+    try:
+        run()
+    except TextInputError as error:
+        report.update(outcome='failed', reason=str(error), effect_sent=error.effect_sent)
+        return report
+    step = {'index': 1, 'decision': {'semantic': {'operation': 'TYPE_TEXT', 'target': {}}}, 'effect_sent': True, 'verified': True}
+    report.update(outcome='completed', verified=True, completion_scope='single_insertion', steps=[step])
+    return report
+
+
+def _recorded(goal, desktop, options, local=None):
+    """Run one new command and remember what it changed, so it can be repeated, corrected or undone.
+
+    `local` does the command here instead (typing words already known), under the same record."""
+
+    text = getattr(desktop, 'text', None)
+    record = text is not None and not options.get('dry_run')
+    if record:
+        text.journal = []
+        try:
+            before = followup.scene(desktop)
+        except Exception:
+            before = followup.Scene()
+    try:
+        report = _typed(goal, local) if local else _run(goal, desktop, **options)
+    finally:
+        journal = text.journal if record else []
+        if record:
+            text.journal = None
+    if not record:
+        return report
+    desktop.last_command = (goal, report)
+    if not report.get('effect_sent'):
+        return report
+    try:
+        after = followup.scene(desktop)
+    except Exception:
+        after = followup.Scene()
+    changes = [change for change in journal if change.seal()]
+    scene = followup.differences(desktop, before, after, any(isinstance(c, followup.KeyChange) for c in changes))
+    if not report.get('verified') and not any(step.get('verified') for step in report.get('steps', ())):
+        # Nothing was seen to happen: keep only what was read back as changed, never a step taken on trust.
+        changes = [c for c in changes if isinstance(c, (followup.TextChange, followup.ControlChange,
+                                                        followup.ScrollChange, followup.StyleChange))]
+        if not changes and not scene:
+            return report
+    if changes and all(change.nothing for change in changes) and not scene:
+        return report  # select all, copy: nothing to put back, so undo reaches the command before
+    if not changes and not scene and journal and all(change.kept for change in journal):
+        return report  # every setting it touched reads as it was (picked again, sorted again): nothing to put back
+    if not changes and not scene:
+        changes = [followup.Lasting()]  # something happened that wasn't recorded; never skip past it to an older command
+    desktop.memory = (getattr(desktop, 'memory', None) or [])[-(followup.MEMORY - 1):] + [
+        followup.Done(goal, report, [c for c in changes if not c.nothing], scene)]
+    return report
+
+
+def _run(goal: str, desktop: object, **options) -> dict[str, object]:
     """Send a request to the loop route() picked; the old loop may hand over what it found nothing for."""
 
     # A restricted run (dry run, streaming clause, queued app) never reaches the generic loop.

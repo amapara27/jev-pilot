@@ -237,7 +237,7 @@ TASKS = [
          lambda f, _: (lambda p: ({'unmute', 'exit full screen'} <= p.keys(), {'player': sorted(k for k in p if k not in ('time', 'length'))}))(player()),
          clean=lambda f: (F.keys('key code 53'), sleep(1.5), stop_video(f))),
     Task('lecture_notes', 'Pause this, save where I am, then carry on', ('pause the video', 'copy the page address and paste it in my note',
-         'type rewatch this part', 'switch to Safari', 'skip back ten seconds', 'play the video'), lambda f: noted(f, video),
+         'type rewatch this part', 'switch to Safari', 'skip back ten seconds', 'play the video'), lambda f: noted(f, played),
          lambda f, _: (lambda p, t: ('pause' in p and 'youtube.com/watch' in t and 'rewatch this part' in t,
                                      {'playing': 'pause' in p, 'link': 'youtube.com/watch' in t, 'line': 'rewatch this part' in t}))(player(), note_text()),
          clean=stop_video),
@@ -305,6 +305,13 @@ def front_page(desktop):
     text, front = desktop.text, desktop.frontmost()
     window = text.read(text.application(int(front.processIdentifier())), 'AXFocusedWindow')
     return f"{front.localizedName()} {(browser_url(text, window) or '')[:70] if window is not None else 'no window'}"
+
+
+def played(f):
+    """A video that has run long enough for "skip back ten seconds" to have somewhere to go."""
+
+    video(f)
+    sleep(12)  # YouTube's time readout doesn't update while its controls are hidden, so wait by the clock
 
 
 def run_task(task, f, desktop):
